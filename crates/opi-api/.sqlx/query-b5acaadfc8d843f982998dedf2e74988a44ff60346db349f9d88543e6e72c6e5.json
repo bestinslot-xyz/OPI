@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select overall_balance::text as \"overall_balance\", available_balance::text as \"available_balance\"\n            from brc20_historic_balances\n            where block_height < $1\n              and pkscript = $2\n              and tick = $3\n            order by id desc\n            limit 1;",
+  "query": "select overall_balance::text as \"overall_balance\", available_balance::text as \"available_balance\"\n            from brc20_historic_balances\n            where block_height < $1\n              and sha256((pkscript)::bytea) = sha256(($2::text)::bytea) and pkscript = $2\n              and tick = $3\n            order by id desc\n            limit 1;",
   "describe": {
     "columns": [
       {
@@ -28,5 +28,5 @@
       null
     ]
   },
-  "hash": "fde9455b01bf8c4876f96a043126466ee61e000725a5c1c57f9619a8d1a86323"
+  "hash": "b5acaadfc8d843f982998dedf2e74988a44ff60346db349f9d88543e6e72c6e5"
 }

@@ -163,7 +163,7 @@ pub async fn prune(tx: &mut PgConnection, deep: i32) -> Result<(), sqlx::Error> 
              DELETE FROM brc20_event_parties p
              USING (SELECT d.id, k FROM doomed d
                     CROSS JOIN LATERAL unnest(brc20_event_party_pkscripts(d.event)) AS k) x
-             WHERE p.pkscript = x.k AND p.event_id = x.id
+             WHERE sha256(p.pkscript) = sha256(x.k) AND p.pkscript = x.k AND p.event_id = x.id
          )
          DELETE FROM brc20_events e USING doomed d WHERE e.id = d.id",
         kept = kept_below("$1")
@@ -175,7 +175,8 @@ pub async fn prune(tx: &mut PgConnection, deep: i32) -> Result<(), sqlx::Error> 
         "DELETE FROM brc20_historic_balances o
          USING (SELECT pkscript, tick, max(id) AS keep FROM brc20_historic_balances
                 WHERE block_height = $1 GROUP BY pkscript, tick) k
-         WHERE o.pkscript = k.pkscript AND o.tick = k.tick
+         WHERE sha256((o.pkscript)::bytea) = sha256((k.pkscript)::bytea)
+           AND o.pkscript = k.pkscript AND o.tick = k.tick
            AND o.block_height <= $1 AND o.id <> k.keep",
     )
     .bind(deep)

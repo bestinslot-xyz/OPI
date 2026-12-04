@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select b.id as \"id!\", b.block_height as \"block_height!\", h.block_time as \"block_time?\",\n                        b.overall_balance::text as \"overall_balance!\",\n                        b.available_balance::text as \"available_balance!\"\n                    from brc20_historic_balances b\n                    left join brc20_block_hashes h on h.block_height = b.block_height\n                    where b.pkscript = $1 and b.tick = $2\n                      and ($3::text is null or b.wallet = $3)\n                      and ($4::int8 is null or (b.block_height <= $5 and b.id < $4))\n                    order by b.block_height desc, b.id desc\n                    limit $6;",
+  "query": "select b.id as \"id!\", b.block_height as \"block_height!\", h.block_time as \"block_time?\",\n                        b.overall_balance::text as \"overall_balance!\",\n                        b.available_balance::text as \"available_balance!\"\n                    from brc20_historic_balances b\n                    left join brc20_block_hashes h on h.block_height = b.block_height\n                    where b.tick = $2\n                      and sha256((b.pkscript)::bytea) = sha256(($1::text)::bytea) and b.pkscript = $1\n                      and ($3::text is null or b.wallet = $3)\n                      and ($4::int8 is null or (b.block_height <= $5 and b.id < $4))\n                    order by b.block_height desc, b.id desc\n                    limit $6;",
   "describe": {
     "columns": [
       {
@@ -67,5 +67,5 @@
       null
     ]
   },
-  "hash": "ee71a579a145e8ff63a3abf66781b6db5b0e28af87cfc59bd62bbb1604385909"
+  "hash": "8cfce9364217ba3f8e608ea50d1bc17daa8226211766f03a105e6181efa7b7cf"
 }

@@ -512,7 +512,7 @@ async fn balance_on_block(
         r#"select overall_balance::text as "overall_balance", available_balance::text as "available_balance"
             from brc20_historic_balances
             where block_height < $1
-              and pkscript = $2
+              and sha256((pkscript)::bytea) = sha256(($2::text)::bytea) and pkscript = $2
               and tick = $3
             order by id desc
             limit 1;"#,
@@ -690,7 +690,7 @@ async fn get_current_balance_of_wallet(
         sqlx::query!(
             r#"select overall_balance::text as "overall_balance", available_balance::text as "available_balance"
                 from brc20_current_balances
-                where pkscript = $1
+                where sha256((pkscript)::bytea) = sha256(($1::text)::bytea) and pkscript = $1
                   and tick = $2
                 limit 1;"#,
             params::text(&pkscript)?,
@@ -765,7 +765,8 @@ async fn get_valid_tx_notes_of_wallet(
         sqlx::query!(
             r#"select tick, inscription_id, amount::text as "amount", block_height as "genesis_height"
                 from brc20_unused_txes
-                where current_holder_pkscript = $1
+                where sha256((current_holder_pkscript)::bytea) = sha256(($1::text)::bytea)
+                  and current_holder_pkscript = $1
                 order by tick asc, inscription_id asc;"#,
             params::text(&pkscript)?,
         )

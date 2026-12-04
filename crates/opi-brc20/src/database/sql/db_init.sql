@@ -19,8 +19,12 @@ CREATE TABLE public.brc20_historic_balances (
 	CONSTRAINT brc20_historic_balances_pk PRIMARY KEY (id)
 );
 CREATE INDEX brc20_historic_balances_block_height_idx ON public.brc20_historic_balances USING btree (block_height);
-CREATE INDEX brc20_historic_balances_pkscript_tick_block_height_idx ON public.brc20_historic_balances USING btree (pkscript, tick, block_height);
-CREATE INDEX IF NOT EXISTS brc20_historic_balances_tick_pkscript_block_height_id_idx ON public.brc20_historic_balances USING btree (tick, pkscript, block_height DESC, id DESC) INCLUDE (wallet, overall_balance, available_balance);
+-- pkScripts are keyed by sha256 in btree indexes (a script can be longer
+-- than a btree key); the hex text reads as its ASCII bytes. The snapshot
+-- indexes split the scripts at 2048 hex digits, which fit a btree key.
+CREATE INDEX IF NOT EXISTS brc20_historic_balances_pkscript_sha256_tick_height_id_idx ON public.brc20_historic_balances USING btree (sha256((pkscript)::bytea), tick, block_height DESC, id DESC);
+CREATE INDEX IF NOT EXISTS brc20_historic_balances_snapshot_short_idx ON public.brc20_historic_balances USING btree (tick, pkscript, block_height DESC, id DESC) INCLUDE (wallet, overall_balance, available_balance) WHERE (length(pkscript) <= 2048);
+CREATE INDEX IF NOT EXISTS brc20_historic_balances_snapshot_long_idx ON public.brc20_historic_balances USING btree (tick, block_height) WHERE (length(pkscript) > 2048);
 
 CREATE TABLE public.brc20_events (
 	id bigserial NOT NULL,
@@ -78,9 +82,9 @@ $$;
 -- events: a wallet's events newest first are a backward range scan.
 CREATE TABLE public.brc20_event_parties (
 	pkscript bytea NOT NULL,
-	event_id int8 NOT NULL,
-	CONSTRAINT brc20_event_parties_pk PRIMARY KEY (pkscript, event_id)
+	event_id int8 NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS brc20_event_parties_pkscript_sha256_event_id_idx ON public.brc20_event_parties USING btree (sha256(pkscript), event_id);
 
 CREATE TABLE IF NOT EXISTS public.evm_addresses (
 	id serial PRIMARY KEY,
@@ -160,7 +164,7 @@ CREATE TABLE public.brc20_current_balances (
 	CONSTRAINT brc20_current_balances_pk PRIMARY KEY (id)
 );
 
-CREATE UNIQUE INDEX brc20_current_balances_pkscript_tick_idx ON public.brc20_current_balances USING btree (pkscript, tick);
+CREATE UNIQUE INDEX IF NOT EXISTS brc20_current_balances_pkscript_sha256_tick_idx ON public.brc20_current_balances USING btree (sha256((pkscript)::bytea), tick);
 CREATE INDEX brc20_current_balances_block_height_idx ON public.brc20_current_balances USING btree (block_height);
 CREATE INDEX brc20_current_balances_tick_idx ON public.brc20_current_balances USING btree (tick);
 CREATE INDEX brc20_current_balances_wallet_idx ON public.brc20_current_balances USING btree (wallet);
@@ -179,7 +183,7 @@ CREATE TABLE public.brc20_unused_txes (
 CREATE UNIQUE INDEX brc20_unused_txes_inscription_id_idx ON public.brc20_unused_txes USING btree (inscription_id);
 -- the unused transfer routes: by ticker, by holder pkScript, by holder address
 CREATE INDEX brc20_unused_txes_tick_idx ON public.brc20_unused_txes USING btree (tick);
-CREATE INDEX brc20_unused_txes_pkscript_idx ON public.brc20_unused_txes USING btree (current_holder_pkscript);
+CREATE INDEX IF NOT EXISTS brc20_unused_txes_pkscript_sha256_idx ON public.brc20_unused_txes USING btree (sha256((current_holder_pkscript)::bytea));
 CREATE INDEX brc20_unused_txes_wallet_idx ON public.brc20_unused_txes USING btree (current_holder_wallet);
 
 CREATE TABLE public.brc20_bitcoin_rpc_result_cache (
