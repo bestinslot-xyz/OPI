@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select c.pkscript, c.balance::text as \"balance!\"\n            from runes_current_balances c\n            where c.rune_id = $1\n              and ($2::text is null or (c.balance, c.pkscript) < ($2::text::numeric, $3::bytea))\n            order by c.balance desc, c.pkscript desc\n            limit $4;",
+  "query": "select c.pkscript, c.balance::text as \"balance!\"\n            from runes_current_balances c\n            where c.rune_id = $1\n              and ($2::text is null\n                   or (c.balance, sha256(c.pkscript)) < ($2::text::numeric, sha256($3::bytea)))\n            order by c.balance desc, sha256(c.pkscript) desc\n            limit $4;",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       null
     ]
   },
-  "hash": "d0262ba79f1e698491dc246123f239cdd52c12864be7324baafdcc74c1df1766"
+  "hash": "4bb6bef8b8a6921e01ef3132803a4ac454b981d1fa50544f314ac745594ef155"
 }

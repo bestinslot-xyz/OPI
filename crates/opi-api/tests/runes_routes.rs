@@ -529,34 +529,44 @@ async fn a_runes_holders_page_by_balance() {
             "after",
         )
         .await;
-        let order = [[7, 4, 1], [6, 3, 5]];
+        // largest balance first, ties by the pkScript's sha256, descending
+        use sha2::Digest;
+        let order: Vec<u8> = [vec![7, 4, 1], vec![6, 3], vec![5, 2]]
+            .into_iter()
+            .flat_map(|mut tied| {
+                tied.sort_by_key(|n| {
+                    std::cmp::Reverse(sha2::Sha256::digest(hex::decode(pk(*n)).unwrap()))
+                });
+                tied
+            })
+            .collect();
         assert_eq!(
             ids(&paged, "pkscript"),
-            vec![
-                order[0].map(pk).to_vec(),
-                order[1].map(pk).to_vec(),
-                vec![pk(2)],
-            ]
+            order
+                .chunks(3)
+                .map(|page| page.iter().map(|n| pk(*n)).collect())
+                .collect::<Vec<Vec<String>>>()
         );
+        let third = order[2];
         assert_eq!(
             ids(&paged, "balance").concat(),
             ["30", "30", "30", "20", "20", "10", "10"]
         );
         assert_eq!(
             paged[0][2],
-            json!({"address": addr(1), "pkscript": pk(1), "balance": "30"})
+            json!({"address": addr(third), "pkscript": pk(third), "balance": "30"})
         );
         let page = result(&app, "/v1/runes/rune/holders?rune=FIR.STRUNE&limit=3").await;
         assert_eq!(page["rune_id"], "10:1");
         assert_eq!(page["spaced_rune_name"], "FIR•STRUNE");
         assert_eq!(page["divisibility"], 2);
-        assert_eq!(page["next_after"], format!("30:{}", pk(1)));
+        assert_eq!(page["next_after"], format!("30:{}", pk(third)));
         // a cursor's pkScript may be upper case
         let upper = result(
             &app,
             &format!(
                 "/v1/runes/rune/holders?rune=FIRSTRUNE&limit=3&after=30%3A{}",
-                pk(1).to_uppercase()
+                pk(third).to_uppercase()
             ),
         )
         .await;
@@ -589,17 +599,26 @@ async fn a_runes_holders_page_by_balance() {
             })
             .collect();
         assert_eq!(listed, ours);
-        assert_eq!(parity["result"][2]["wallet_addr"], addr(1));
+        assert_eq!(parity["result"][2]["wallet_addr"], addr(third));
         assert_eq!(parity["db_block_height"], 40);
         // scripts without an address, one a 402-digit bare multisig, which
         // a page can end on: its cursor is longer than the other lists'
         let multisig = multisig();
+        let mut tied = [
+            json!({"address": null, "pkscript": multisig, "balance": "2"}),
+            json!({"address": addr(1), "pkscript": pk(1), "balance": "2"}),
+        ];
+        tied.sort_by_key(|h| {
+            std::cmp::Reverse(sha2::Sha256::digest(
+                hex::decode(h["pkscript"].as_str().unwrap()).unwrap(),
+            ))
+        });
         let seed = result(&app, "/v1/runes/rune/holders?rune=1%3A0").await;
         assert_eq!(
             seed["holders"],
             json!([
-                {"address": null, "pkscript": multisig, "balance": "2"},
-                {"address": addr(1), "pkscript": pk(1), "balance": "2"},
+                tied[0],
+                tied[1],
                 {"address": null, "pkscript": "ffff", "balance": "1"},
             ])
         );
@@ -610,12 +629,13 @@ async fn a_runes_holders_page_by_balance() {
             "after",
         )
         .await;
+        let tied_pk = |i: usize| tied[i]["pkscript"].as_str().unwrap().to_string();
         assert_eq!(
             ids(&paged, "pkscript"),
-            vec![vec![multisig.clone()], vec![pk(1)], vec!["ffff".into()]]
+            vec![vec![tied_pk(0)], vec![tied_pk(1)], vec!["ffff".into()]]
         );
         let first = result(&app, "/v1/runes/rune/holders?rune=1%3A0&limit=1").await;
-        assert_eq!(first["next_after"], format!("2:{multisig}"));
+        assert_eq!(first["next_after"], format!("2:{}", tied_pk(0)));
         expect(
             &app,
             "/v1/runes/rune/holders?rune=NOSUCHRUNE",

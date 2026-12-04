@@ -374,7 +374,8 @@ async fn balance_on_block(
         r#"select pkscript as "pkscript?", rite.rune_id as "rune_id?", rite.rune_name as "rune_name?", sum(balance)::text as "total_balance"
             from runes_outpoint_to_balances rotb, unnest(rune_ids, balances) as u(rune_id, balance)
             left join runes_id_to_entry rite on rite.rune_id = u.rune_id
-            where pkscript = $1 and block_height < $2 and (spent_block_height is null or spent_block_height >= $2)
+            where sha256(pkscript) = sha256($1) and pkscript = $1
+              and block_height < $2 and (spent_block_height is null or spent_block_height >= $2)
             group by pkscript, rite.rune_id, rite.rune_name;"#,
         wallet,
         params::int4(rules, &block_height)?,
@@ -483,7 +484,7 @@ async fn get_current_balance_of_wallet(
         r#"select pkscript as "pkscript?", rite.rune_id as "rune_id?", rite.rune_name as "rune_name?", sum(balance)::text as "total_balance"
             from runes_outpoint_to_balances rotb, unnest(rune_ids, balances) as u(rune_id, balance)
             left join runes_id_to_entry rite on rite.rune_id = u.rune_id
-            where pkscript = $1 and spent_block_height is null
+            where sha256(pkscript) = sha256($1) and pkscript = $1 and spent_block_height is null
             group by pkscript, rite.rune_id, rite.rune_name;"#,
         wallet,
     )
@@ -555,7 +556,7 @@ async fn get_unspent_rune_outpoints_of_wallet(
     let rows = sqlx::query!(
         r#"select pkscript as "pkscript?", encode(rotb.txid, 'hex') || ':' || rotb.vout as "outpoint?", rotb.rune_ids::text as "rune_ids", rotb.balances::text as "balances"
             from runes_outpoint_to_balances rotb
-            where pkscript = $1 and spent_block_height is null;"#,
+            where sha256(pkscript) = sha256($1) and pkscript = $1 and spent_block_height is null;"#,
         wallet,
     )
     .fetch_all(db.pool()?)
@@ -632,13 +633,14 @@ async fn holders(
     // runes_current_balances holds, per rune and pkScript, the positive sum
     // of the unspent outpoints' balances, which is the JavaScript route's
     // group-by: every stored outpoint balance is positive. A backward scan
-    // of runes_current_balances_rune_id_balance_idx answers it largest
-    // first, the order its parseInt sort keeps.
+    // of runes_current_balances_rune_id_balance_sha256_idx answers it
+    // largest first, the order its parseInt sort keeps; ties order by the
+    // pkScript's sha256.
     let rows = sqlx::query!(
         r#"select c.pkscript, c.rune_id, c.balance::text as "total_balance"
             from runes_current_balances c
             where c.rune_id = $1
-            order by c.balance desc, c.pkscript desc;"#,
+            order by c.balance desc, sha256(c.pkscript) desc;"#,
         params::text(&rune_id)?,
     )
     .fetch_all(pool)
