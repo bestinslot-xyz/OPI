@@ -364,8 +364,10 @@ pub(super) async fn wallet_history(
     let height = indexed_height(&mut tx).await?;
     let network = network_in(&mut tx).await?;
     // inscriptions_events_pkscript_sha256_id_idx, read backwards from the
-    // cursor, `pkscript = $1` keeping the wallet's own rows; each receipt's
-    // next transfer through _sequence_number_id_idx
+    // cursor: the wallet is bounded as a (sha256(pkscript), id) range so the
+    // planner walks the index and stops at the page instead of sorting every
+    // receipt, and `pkscript = $1` keeps the wallet's own rows. Each
+    // receipt's next transfer through _sequence_number_id_idx.
     let rows = match wallet.pkscript_bytes(&network) {
         None => Vec::new(),
         Some(script) => {
@@ -396,7 +398,9 @@ pub(super) async fn wallet_history(
                         on rh.block_height = (r.id >> 32)::int4
                     left join inscriptions_block_hashes sh
                         on sh.block_height = (s.id >> 32)::int4
-                    where sha256(r.pkscript) = sha256($1) and r.pkscript = $1 and r.id < $2
+                    where (sha256(r.pkscript), r.id) < (sha256($1), $2)
+                      and (sha256(r.pkscript), r.id) > (sha256($1), -1)
+                      and r.pkscript = $1
                     order by sha256(r.pkscript) desc, r.id desc
                     limit $3;"#,
                 script,
