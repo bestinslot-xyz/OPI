@@ -5,9 +5,10 @@
 //!
 //! - `brc20_current_balances`: unique `(sha256(pkscript), tick)`, the balance
 //!   upsert's conflict key and a wallet's balances.
-//! - `brc20_historic_balances`: `(sha256(pkscript), tick, block_height)`, a
-//!   wallet's balances over every ticker and at a height. The snapshot index
-//!   on `(tick, sha256(pkscript), ...)` is in [`snapshot_indexes`].
+//! - `brc20_historic_balances`: `(sha256(pkscript), tick, block_height DESC,
+//!   id DESC)`, a wallet's latest balance of a ticker (the indexer's balance
+//!   reads), its balances over every ticker, at a height, and its history.
+//!   The snapshot indexes are in [`snapshot_indexes`].
 //! - `brc20_event_parties`: unique `(sha256(pkscript), event_id)`, a wallet's
 //!   events newest first and the parties' deletes.
 //! - `brc20_unused_txes`: `sha256(current_holder_pkscript)`, a holder's
@@ -34,8 +35,8 @@ pub const INDEXES: [(&str, &str); 4] = [
         "CREATE UNIQUE INDEX IF NOT EXISTS brc20_current_balances_pkscript_sha256_tick_idx ON public.brc20_current_balances USING btree (sha256((pkscript)::bytea), tick)",
     ),
     (
-        "brc20_historic_balances_pkscript_sha256_tick_block_height_idx",
-        "CREATE INDEX IF NOT EXISTS brc20_historic_balances_pkscript_sha256_tick_block_height_idx ON public.brc20_historic_balances USING btree (sha256((pkscript)::bytea), tick, block_height)",
+        "brc20_historic_balances_pkscript_sha256_tick_height_id_idx",
+        "CREATE INDEX IF NOT EXISTS brc20_historic_balances_pkscript_sha256_tick_height_id_idx ON public.brc20_historic_balances USING btree (sha256((pkscript)::bytea), tick, block_height DESC, id DESC)",
     ),
     (
         "brc20_event_parties_pkscript_sha256_event_id_idx",

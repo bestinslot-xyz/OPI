@@ -327,6 +327,36 @@ async fn a_past_snapshot_takes_each_holders_latest_row_at_or_below_the_height() 
     .await;
 }
 
+/// A holder whose pkScript is longer than the short snapshot index holds
+/// (2048 hex digits) is listed with its latest row like the rest.
+#[tokio::test]
+async fn a_snapshot_lists_a_holder_with_a_long_pkscript() {
+    with_history_pool("long", 10, |app, pool| async move {
+        let long = "ab".repeat(1500);
+        sqlx::query(
+            "INSERT INTO brc20_historic_balances (pkscript, wallet, tick, overall_balance,
+                                                  available_balance, block_height)
+             VALUES ($1, '', 'pepe', 5, 5, 230), ($1, '', 'pepe', 7, 6, 240)",
+        )
+        .bind(&long)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let alice = holder(Some("tb1qalice"), Some("0014a1"), None, [10, 10, 0]);
+        for (height, balances) in [(235, [5, 5, 0]), (300, [7, 6, 0])] {
+            let answer =
+                common::get(&app, &format!("{ROUTE}?ticker=pepe&block_height={height}")).await;
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            assert_eq!(
+                holders_of(&answer.body),
+                [alice.clone(), holder(None, Some(&long), None, balances)].join(","),
+                "{height}"
+            );
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn the_tip_snapshot_lists_the_holders_routes_rows() {
     with_history("tip", |app| async move {

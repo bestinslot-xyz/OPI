@@ -4,12 +4,13 @@
 //! ticker's rows in that order and carries the columns the route reads, so
 //! Postgres reads them with an index-only scan, in order and without a sort.
 //!
-//! - `brc20_historic_balances_tick_sha256_block_height_id_idx` on
-//!   `(tick, sha256(pkscript), block_height DESC, id DESC)`, including
-//!   `wallet`, `overall_balance` and `available_balance`. It keys the
-//!   pkScript by its sha256, since a script can be longer than a btree key;
-//!   the route reads each kept holder's pkScript by `id`. It also serves a
-//!   wallet's latest balance of a ticker.
+//! - `brc20_historic_balances_snapshot_short_idx` on
+//!   `(tick, pkscript, block_height DESC, id DESC)`, including `wallet`,
+//!   `overall_balance` and `available_balance`, over the pkScripts of at most
+//!   [`SHORT_PKSCRIPT`] hex digits, which fit a btree key.
+//! - `brc20_historic_balances_snapshot_long_idx` on `(tick, block_height)`
+//!   over the longer pkScripts, which the route reads from the table and
+//!   sorts; such scripts are rare.
 //! - `brc20_prog_historical_balances_ticker_wallet_block_height_idx` on
 //!   `(ticker, wallet, block_height DESC)`, including `amount`.
 //!
@@ -19,20 +20,29 @@
 //! CONCURRENTLY`, so the indexer keeps writing the tables during the build.
 //! A build that failed or was cut off leaves an invalid index, which the next
 //! start drops and builds again; one that another session is still building
-//! is left to it. Once both are valid, the `(tick)` and `(ticker)` indexes,
-//! which they lead with, and the `(tick, pkscript, ...)` index the hashed one
-//! replaces, are dropped.
+//! is left to it. Once all are valid, the `(tick)` and `(ticker)` indexes,
+//! which they lead with, and the `(tick, pkscript, ...)` index over every
+//! pkScript, which the split replaces, are dropped.
 
 use {
     sqlx::{Pool, Postgres, Row},
     std::time::Instant,
 };
 
+/// The longest pkScript, in hex digits, the short snapshot index holds. With
+/// the ticker, the balances and the address it stays under a btree key
+/// (2704 bytes).
+pub const SHORT_PKSCRIPT: usize = 2048;
+
 /// The indexes by name with their definitions.
-pub const INDEXES: [(&str, &str); 2] = [
+pub const INDEXES: [(&str, &str); 3] = [
     (
-        "brc20_historic_balances_tick_sha256_block_height_id_idx",
-        "ON public.brc20_historic_balances USING btree (tick, sha256((pkscript)::bytea), block_height DESC, id DESC) INCLUDE (wallet, overall_balance, available_balance)",
+        "brc20_historic_balances_snapshot_long_idx",
+        "ON public.brc20_historic_balances USING btree (tick, block_height) WHERE (length(pkscript) > 2048)",
+    ),
+    (
+        "brc20_historic_balances_snapshot_short_idx",
+        "ON public.brc20_historic_balances USING btree (tick, pkscript, block_height DESC, id DESC) INCLUDE (wallet, overall_balance, available_balance) WHERE (length(pkscript) <= 2048)",
     ),
     (
         "brc20_prog_historical_balances_ticker_wallet_block_height_idx",
@@ -40,8 +50,8 @@ pub const INDEXES: [(&str, &str); 2] = [
     ),
 ];
 
-/// The `(tick)` and `(ticker)` indexes, and the raw-pkScript one the hashed
-/// index replaces, dropped once the indexes exist.
+/// The `(tick)` and `(ticker)` indexes, and the snapshot index over every
+/// pkScript, dropped once the indexes exist.
 pub const SUPERSEDED: [&str; 3] = [
     "brc20_historic_balances_tick_idx",
     "brc20_prog_historical_balances_ticker_idx",
@@ -143,6 +153,20 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn the_snapshot_indexes_split_the_pkscripts_at_the_short_length() {
+        assert!(
+            INDEXES[0]
+                .1
+                .contains(&format!("length(pkscript) > {SHORT_PKSCRIPT})"))
+        );
+        assert!(
+            INDEXES[1]
+                .1
+                .contains(&format!("length(pkscript) <= {SHORT_PKSCRIPT})"))
+        );
+    }
 }
 
 /// Postgres-backed test on a throwaway database. It skips unless
@@ -159,7 +183,8 @@ mod db_tests {
             "SELECT c.relname::text, i.indisvalid
              FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
              WHERE c.relname IN (
-                 'brc20_historic_balances_tick_sha256_block_height_id_idx',
+                 'brc20_historic_balances_snapshot_long_idx',
+                 'brc20_historic_balances_snapshot_short_idx',
                  'brc20_historic_balances_tick_pkscript_block_height_id_idx',
                  'brc20_prog_historical_balances_ticker_wallet_block_height_idx',
                  'brc20_historic_balances_tick_idx',
@@ -196,10 +221,10 @@ mod db_tests {
         let result = tokio::spawn({
             let pool = pool.clone();
             async move {
-                let built = vec![
-                    (INDEXES[0].0.to_string(), true),
-                    (INDEXES[1].0.to_string(), true),
-                ];
+                let built: Vec<(String, bool)> = INDEXES
+                    .iter()
+                    .map(|(name, _)| (name.to_string(), true))
+                    .collect();
                 sqlx::raw_sql(sqlx::AssertSqlSafe(
                     crate::database::brc20_database::SqlFiles::get_sql_file("db_init.sql")
                         .unwrap(),
@@ -213,7 +238,8 @@ mod db_tests {
                 // left by a cut-off build, has them and not the superseded
                 // ones after a start.
                 sqlx::raw_sql(
-                    "DROP INDEX brc20_historic_balances_tick_sha256_block_height_id_idx;
+                    "DROP INDEX brc20_historic_balances_snapshot_long_idx;
+                     DROP INDEX brc20_historic_balances_snapshot_short_idx;
                      DROP INDEX brc20_prog_historical_balances_ticker_wallet_block_height_idx;
                      CREATE INDEX brc20_historic_balances_tick_pkscript_block_height_id_idx
                          ON public.brc20_historic_balances (tick, pkscript, block_height DESC, id DESC);
@@ -243,7 +269,7 @@ mod db_tests {
                             true
                         ),
                         ("brc20_prog_historical_balances_ticker_idx".to_string(), true),
-                        (INDEXES[1].0.to_string(), false),
+                        (INDEXES[2].0.to_string(), false),
                     ]
                 );
                 create_if_missing(&pool).await.unwrap();

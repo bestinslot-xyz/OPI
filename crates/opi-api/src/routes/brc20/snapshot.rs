@@ -568,21 +568,28 @@ async fn write_rows(
     }
     // Each side takes, per holder, its latest row at or below the height,
     // then keeps the positive balances; `m` and the select are those of
-    // the holders route. The BRC20 side walks the snapshot index, keyed by
-    // the pkScript's sha256, and reads each kept holder's pkScript by id.
+    // the holders route. The BRC20 side reads the pkScripts of at most 2048
+    // hex digits from the short snapshot index, index-only and in order,
+    // and the longer ones from the table through the long snapshot index
+    // (`snapshot_indexes::SHORT_PKSCRIPT` is the split, which the
+    // `length(pkscript)` conditions repeat to match the indexes).
     let mut rows = sqlx::query_as!(
         HolderRow,
         r#"with bl as (
-                select distinct on (sha256((pkscript)::bytea)) id, wallet, overall_balance, available_balance
-                from brc20_historic_balances
-                where tick = $1 and block_height <= $3
-                  and sha256((pkscript)::bytea) <> sha256(($2::text)::bytea)
-                order by sha256((pkscript)::bytea), block_height desc, id desc
+                (select distinct on (pkscript) pkscript, wallet, overall_balance, available_balance
+                 from brc20_historic_balances
+                 where tick = $1 and block_height <= $3 and pkscript <> $2
+                   and length(pkscript) <= 2048
+                 order by pkscript, block_height desc, id desc)
+                union all
+                (select distinct on (pkscript) pkscript, wallet, overall_balance, available_balance
+                 from brc20_historic_balances
+                 where tick = $1 and block_height <= $3 and length(pkscript) > 2048
+                 order by pkscript, block_height desc, id desc)
             ), b as (
-                select h.pkscript, nullif(bl.wallet, '') as wallet, bl.overall_balance, bl.available_balance
+                select pkscript, nullif(wallet, '') as wallet, overall_balance, available_balance
                 from bl
-                join brc20_historic_balances h on h.id = bl.id
-                where bl.overall_balance > 0
+                where overall_balance > 0
             ), pl as (
                 select distinct on (wallet) wallet, amount
                 from brc20_prog_historical_balances

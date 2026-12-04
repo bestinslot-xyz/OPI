@@ -20,9 +20,11 @@ CREATE TABLE public.brc20_historic_balances (
 );
 CREATE INDEX brc20_historic_balances_block_height_idx ON public.brc20_historic_balances USING btree (block_height);
 -- pkScripts are keyed by sha256 in btree indexes (a script can be longer
--- than a btree key); the hex text reads as its ASCII bytes.
-CREATE INDEX IF NOT EXISTS brc20_historic_balances_pkscript_sha256_tick_block_height_idx ON public.brc20_historic_balances USING btree (sha256((pkscript)::bytea), tick, block_height);
-CREATE INDEX IF NOT EXISTS brc20_historic_balances_tick_sha256_block_height_id_idx ON public.brc20_historic_balances USING btree (tick, sha256((pkscript)::bytea), block_height DESC, id DESC) INCLUDE (wallet, overall_balance, available_balance);
+-- than a btree key); the hex text reads as its ASCII bytes. The snapshot
+-- indexes split the scripts at 2048 hex digits, which fit a btree key.
+CREATE INDEX IF NOT EXISTS brc20_historic_balances_pkscript_sha256_tick_height_id_idx ON public.brc20_historic_balances USING btree (sha256((pkscript)::bytea), tick, block_height DESC, id DESC);
+CREATE INDEX IF NOT EXISTS brc20_historic_balances_snapshot_short_idx ON public.brc20_historic_balances USING btree (tick, pkscript, block_height DESC, id DESC) INCLUDE (wallet, overall_balance, available_balance) WHERE (length(pkscript) <= 2048);
+CREATE INDEX IF NOT EXISTS brc20_historic_balances_snapshot_long_idx ON public.brc20_historic_balances USING btree (tick, block_height) WHERE (length(pkscript) > 2048);
 
 CREATE TABLE public.brc20_events (
 	id bigserial NOT NULL,
