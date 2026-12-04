@@ -868,10 +868,11 @@ async fn wallet(State(db): State<Db>, JsQuery(query): JsQuery) -> Result<Reply, 
         Wallet::Address(address) => (Some(address.clone()), None),
         Wallet::PkScript(pkscript) => (None, Some(pkscript.clone())),
     };
-    // inscriptions_entries_pkscript_seq_idx, read backwards from the cursor.
-    // The wallet is bounded as a (pkscript, sequence_number) range and the
-    // order names pkscript, so the planner reads the composite index instead
-    // of walking the primary key. An address resolves to its pkScript first.
+    // inscriptions_entries_pkscript_sha256_seq_idx, read backwards from the
+    // cursor. The wallet is bounded as a (sha256(pkscript), sequence_number)
+    // range and the order names sha256(pkscript), so the planner reads the
+    // composite index instead of walking the primary key; `pkscript = $1`
+    // keeps the wallet's own rows. An address resolves to its pkScript first.
     let rows = match request.wallet.pkscript_bytes(&network) {
         None => Vec::new(),
         Some(script) => {
@@ -883,13 +884,14 @@ async fn wallet(State(db): State<Db>, JsQuery(query): JsQuery) -> Result<Reply, 
                         e.pkscript, e.genesis_height, e.last_moved_height,
                         $9::text as "network!"
                     from inscriptions_entries e
-                    where (e.pkscript, e.sequence_number) < ($1, $2)
-                      and (e.pkscript, e.sequence_number) > ($1, -1)
+                    where (sha256(e.pkscript), e.sequence_number) < (sha256($1), $2)
+                      and (sha256(e.pkscript), e.sequence_number) > (sha256($1), -1)
+                      and e.pkscript = $1
                       and ($3::text is null or e.media_type = $3)
                       and ($4::text is null or e.media_type like $4)
                       and e.genesis_height between $5 and $6
                       and ($7::bool is null or (e."number" < 0) = $7)
-                    order by e.pkscript desc, e.sequence_number desc
+                    order by sha256(e.pkscript) desc, e.sequence_number desc
                     limit $8;"#,
                 script,
                 after,

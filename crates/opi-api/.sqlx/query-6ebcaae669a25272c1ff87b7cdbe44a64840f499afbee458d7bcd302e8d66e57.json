@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select e.sequence_number, e.inscription_id, e.\"number\", e.content_type,\n                        e.media_type, e.charms,\n                        encode(e.txid, 'hex') || ':' || e.vout as \"outpoint!\", e.\"offset\",\n                        e.pkscript, e.genesis_height, e.last_moved_height,\n                        $9::text as \"network!\"\n                    from inscriptions_entries e\n                    where (e.pkscript, e.sequence_number) < ($1, $2)\n                      and (e.pkscript, e.sequence_number) > ($1, -1)\n                      and ($3::text is null or e.media_type = $3)\n                      and ($4::text is null or e.media_type like $4)\n                      and e.genesis_height between $5 and $6\n                      and ($7::bool is null or (e.\"number\" < 0) = $7)\n                    order by e.pkscript desc, e.sequence_number desc\n                    limit $8;",
+  "query": "select e.sequence_number, e.inscription_id, e.\"number\", e.content_type,\n                        e.media_type, e.charms,\n                        encode(e.txid, 'hex') || ':' || e.vout as \"outpoint!\", e.\"offset\",\n                        e.pkscript, e.genesis_height, e.last_moved_height,\n                        $9::text as \"network!\"\n                    from inscriptions_entries e\n                    where (sha256(e.pkscript), e.sequence_number) < (sha256($1), $2)\n                      and (sha256(e.pkscript), e.sequence_number) > (sha256($1), -1)\n                      and e.pkscript = $1\n                      and ($3::text is null or e.media_type = $3)\n                      and ($4::text is null or e.media_type like $4)\n                      and e.genesis_height between $5 and $6\n                      and ($7::bool is null or (e.\"number\" < 0) = $7)\n                    order by sha256(e.pkscript) desc, e.sequence_number desc\n                    limit $8;",
   "describe": {
     "columns": [
       {
@@ -154,5 +154,5 @@
       null
     ]
   },
-  "hash": "176fc5734c4d73d25662e285bc5bb449a52eef58af05cac634555c806b8fc7a2"
+  "hash": "6ebcaae669a25272c1ff87b7cdbe44a64840f499afbee458d7bcd302e8d66e57"
 }

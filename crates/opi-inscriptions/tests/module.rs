@@ -740,8 +740,8 @@ fn chain(height: u32) -> Arc<Chain> {
 async fn secondary_indexes(conn: &mut PgConnection) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT indexname::text FROM pg_indexes WHERE indexname IN \
-         ('inscriptions_entries_outpoint_idx', 'inscriptions_entries_pkscript_seq_idx', \
-          'inscriptions_events_sequence_number_id_idx', 'inscriptions_events_pkscript_id_idx') \
+         ('inscriptions_entries_outpoint_idx', 'inscriptions_entries_pkscript_sha256_seq_idx', \
+          'inscriptions_events_sequence_number_id_idx', 'inscriptions_events_pkscript_sha256_id_idx') \
          ORDER BY indexname",
     )
     .fetch_all(conn)
@@ -751,10 +751,92 @@ async fn secondary_indexes(conn: &mut PgConnection) -> Vec<String> {
 
 const ALL_SECONDARY: [&str; 4] = [
     "inscriptions_entries_outpoint_idx",
-    "inscriptions_entries_pkscript_seq_idx",
-    "inscriptions_events_pkscript_id_idx",
+    "inscriptions_entries_pkscript_sha256_seq_idx",
+    "inscriptions_events_pkscript_sha256_id_idx",
     "inscriptions_events_sequence_number_id_idx",
 ];
+
+/// A pkScript of `len` bytes that Postgres cannot compress below the btree
+/// key limit (2704 bytes), as mainnet block 978560 holds.
+fn incompressible_script(len: usize) -> Vec<u8> {
+    let mut state: u32 = 0x9e37_79b9;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_move_to_a_script_longer_than_a_btree_key_is_indexed() {
+    with_database("long_script", |name| async move {
+        let mut module = InscriptionsModule::new(config(&name), None).await.unwrap();
+        let mut conn = connect(&name).await;
+        assert_eq!(secondary_indexes(&mut conn).await, ALL_SECONDARY);
+        let long = incompressible_script(10_000);
+        module
+            .apply(&view(
+                1,
+                vec![
+                    create("aa", 0, 0, b"image/png", satpoint("aa", 0, 0)),
+                    transfer("aa", 0, satpoint("bb", 0, 0), long.clone()),
+                ],
+            ))
+            .await
+            .unwrap();
+        let stored: Vec<u8> = sqlx::query_scalar(
+            "SELECT pkscript FROM inscriptions_entries WHERE sequence_number = 0",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(stored, long);
+        let received: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM inscriptions_events \
+             WHERE sha256(pkscript) = sha256($1) AND pkscript = $1",
+        )
+        .bind(&long)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(received, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connecting_replaces_the_raw_pkscript_indexes_with_hashed_ones() {
+    with_database("pkscript_reindex", |name| async move {
+        drop(InscriptionsModule::new(config(&name), None).await.unwrap());
+        let mut conn = connect(&name).await;
+        sqlx::raw_sql(
+            "DROP INDEX inscriptions_entries_pkscript_sha256_seq_idx; \
+             DROP INDEX inscriptions_events_pkscript_sha256_id_idx; \
+             CREATE INDEX inscriptions_entries_pkscript_seq_idx \
+                 ON public.inscriptions_entries USING btree (pkscript, sequence_number); \
+             CREATE INDEX inscriptions_events_pkscript_id_idx \
+                 ON public.inscriptions_events USING btree (pkscript, id);",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        drop(InscriptionsModule::new(config(&name), None).await.unwrap());
+        assert_eq!(secondary_indexes(&mut conn).await, ALL_SECONDARY);
+        let raw: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_indexes WHERE indexname IN \
+             ('inscriptions_entries_pkscript_seq_idx', 'inscriptions_events_pkscript_id_idx')",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(raw, 0);
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn a_module_far_behind_the_chain_indexes_without_the_secondary_indexes() {
