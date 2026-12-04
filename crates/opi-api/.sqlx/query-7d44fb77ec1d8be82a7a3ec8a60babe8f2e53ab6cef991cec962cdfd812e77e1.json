@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select pkscript as \"pkscript?\", encode(rotb.txid, 'hex') || ':' || rotb.vout as \"outpoint?\", rotb.rune_ids::text as \"rune_ids\", rotb.balances::text as \"balances\"\n            from runes_outpoint_to_balances rotb\n            where pkscript = $1 and spent_block_height is null;",
+  "query": "select pkscript as \"pkscript?\", encode(rotb.txid, 'hex') || ':' || rotb.vout as \"outpoint?\", rotb.rune_ids::text as \"rune_ids\", rotb.balances::text as \"balances\"\n            from runes_outpoint_to_balances rotb\n            where sha256(pkscript) = sha256($1) and pkscript = $1 and spent_block_height is null;",
   "describe": {
     "columns": [
       {
@@ -45,5 +45,5 @@
       null
     ]
   },
-  "hash": "9fa3e258a50e96368c016f5eabaf6caa8c4f6cbd032994690c225a725a4c98cf"
+  "hash": "7d44fb77ec1d8be82a7a3ec8a60babe8f2e53ab6cef991cec962cdfd812e77e1"
 }

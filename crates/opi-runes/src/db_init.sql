@@ -52,7 +52,7 @@ CREATE TABLE public.runes_outpoint_to_balances (
 	CONSTRAINT runes_outpoint_to_balances_pk PRIMARY KEY (txid, vout)
 );
 CREATE INDEX runes_outpoint_to_balances_block_height_idx ON public.runes_outpoint_to_balances USING btree (block_height);
-CREATE INDEX runes_outpoint_to_balances_pkscript_idx ON public.runes_outpoint_to_balances USING btree (pkscript);
+CREATE INDEX IF NOT EXISTS runes_outpoint_to_balances_pkscript_sha256_idx ON public.runes_outpoint_to_balances USING btree (sha256(pkscript));
 
 CREATE TABLE public.runes_events (
 	id bigserial NOT NULL,
@@ -69,7 +69,7 @@ CREATE TABLE public.runes_events (
 CREATE INDEX runes_events_block_height_idx ON public.runes_events USING btree (block_height);
 CREATE INDEX runes_events_txid_idx ON public.runes_events USING btree (txid);
 CREATE INDEX IF NOT EXISTS runes_events_rune_id_id_idx ON public.runes_events USING btree (rune_id, id);
-CREATE INDEX IF NOT EXISTS runes_events_pkscript_id_idx ON public.runes_events USING btree (pkscript, id);
+CREATE INDEX IF NOT EXISTS runes_events_pkscript_sha256_id_idx ON public.runes_events USING btree (sha256(pkscript), id);
 
 CREATE TABLE public.runes_event_types (
 	id bigserial NOT NULL,
@@ -118,12 +118,12 @@ INSERT INTO public.runes_indexer_version (indexer_version, db_version) VALUES ('
 CREATE TABLE IF NOT EXISTS public.runes_current_balances (
 	rune_id text NOT NULL,
 	pkscript bytea NOT NULL,
-	balance numeric(40) NOT NULL,
-	CONSTRAINT runes_current_balances_pk PRIMARY KEY (pkscript, rune_id)
+	balance numeric(40) NOT NULL
 );
 CREATE TABLE IF NOT EXISTS public.runes_holders (
 	rune_id text NOT NULL,
 	holders int8 NOT NULL DEFAULT 0,
 	CONSTRAINT runes_holders_pk PRIMARY KEY (rune_id)
 );
-CREATE INDEX IF NOT EXISTS runes_current_balances_rune_id_balance_idx ON public.runes_current_balances USING btree (rune_id, balance, pkscript);
+CREATE UNIQUE INDEX IF NOT EXISTS runes_current_balances_pkscript_sha256_rune_id_idx ON public.runes_current_balances USING btree (sha256(pkscript), rune_id);
+CREATE INDEX IF NOT EXISTS runes_current_balances_rune_id_balance_sha256_idx ON public.runes_current_balances USING btree (rune_id, balance, sha256(pkscript));

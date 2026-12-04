@@ -30,8 +30,7 @@ use crate::rules::OutpointColumns;
 pub const TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS public.runes_current_balances (
 	rune_id text NOT NULL,
 	pkscript bytea NOT NULL,
-	balance numeric(40) NOT NULL,
-	CONSTRAINT runes_current_balances_pk PRIMARY KEY (pkscript, rune_id)
+	balance numeric(40) NOT NULL
 );
 CREATE TABLE IF NOT EXISTS public.runes_holders (
 	rune_id text NOT NULL,
@@ -40,20 +39,36 @@ CREATE TABLE IF NOT EXISTS public.runes_holders (
 );
 ";
 
-/// The API's indexes by name, each created at start when missing, and in
+/// The indexes by name, each created at start when missing, and in
 /// db_init.sql.
 ///
-/// - `(rune_id, balance, pkscript)` serves a rune's holders by balance,
-///   walked backwards from a cursor; the primary key, `(pkscript, rune_id)`,
-///   serves a wallet's balances, an address resolved to its pkScript.
+/// pkScripts are keyed by `sha256(pkscript)`, since a script can be longer
+/// than a btree key (2704 bytes); a lookup matches the hash and then the
+/// script.
+///
+/// - The unique `(sha256(pkscript), rune_id)` is the balance upsert's
+///   conflict key and serves a wallet's balances, an address resolved to its
+///   pkScript.
+/// - `(rune_id, balance, sha256(pkscript))` serves a rune's holders by
+///   balance, walked backwards from a cursor.
+/// - `sha256(pkscript)` on `runes_outpoint_to_balances` serves a wallet's
+///   outpoints.
 /// - `rune_name text_pattern_ops` serves the name prefix search, and
 ///   `number` the etchings list and the lists ordered by rune number.
-/// - `(rune_id, id)` and `(pkscript, id)` on `runes_events` serve the rune
-///   and wallet event feeds, newest first.
-pub const INDEXES: [(&str, &str); 5] = [
+/// - `(rune_id, id)` and `(sha256(pkscript), id)` on `runes_events` serve
+///   the rune and wallet event feeds, newest first.
+pub const INDEXES: [(&str, &str); 7] = [
     (
-        "runes_current_balances_rune_id_balance_idx",
-        "CREATE INDEX IF NOT EXISTS runes_current_balances_rune_id_balance_idx ON public.runes_current_balances USING btree (rune_id, balance, pkscript)",
+        "runes_current_balances_pkscript_sha256_rune_id_idx",
+        "CREATE UNIQUE INDEX IF NOT EXISTS runes_current_balances_pkscript_sha256_rune_id_idx ON public.runes_current_balances USING btree (sha256(pkscript), rune_id)",
+    ),
+    (
+        "runes_current_balances_rune_id_balance_sha256_idx",
+        "CREATE INDEX IF NOT EXISTS runes_current_balances_rune_id_balance_sha256_idx ON public.runes_current_balances USING btree (rune_id, balance, sha256(pkscript))",
+    ),
+    (
+        "runes_outpoint_to_balances_pkscript_sha256_idx",
+        "CREATE INDEX IF NOT EXISTS runes_outpoint_to_balances_pkscript_sha256_idx ON public.runes_outpoint_to_balances USING btree (sha256(pkscript))",
     ),
     (
         "runes_id_to_entry_rune_name_pattern_idx",
@@ -68,14 +83,32 @@ pub const INDEXES: [(&str, &str); 5] = [
         "CREATE INDEX IF NOT EXISTS runes_events_rune_id_id_idx ON public.runes_events USING btree (rune_id, id)",
     ),
     (
-        "runes_events_pkscript_id_idx",
-        "CREATE INDEX IF NOT EXISTS runes_events_pkscript_id_idx ON public.runes_events USING btree (pkscript, id)",
+        "runes_events_pkscript_sha256_id_idx",
+        "CREATE INDEX IF NOT EXISTS runes_events_pkscript_sha256_id_idx ON public.runes_events USING btree (sha256(pkscript), id)",
     ),
 ];
 
-/// The single-column event indexes the `(column, id)` ones extend, dropped
-/// at start once those exist.
-pub const SUPERSEDED: [&str; 2] = ["runes_events_rune_id_idx", "runes_events_pkscript_idx"];
+/// The indexes on the raw pkScript bytes that the hashed ones replace,
+/// dropped at start once those exist. `runes_current_balances_pk` is the
+/// primary key constraint of that name.
+pub const RAW_PKSCRIPT_INDEXES: [&str; 5] = [
+    "runes_current_balances_pk",
+    "runes_current_balances_rune_id_balance_idx",
+    "runes_outpoint_to_balances_pkscript_idx",
+    "runes_events_pkscript_id_idx",
+    "runes_events_pkscript_idx",
+];
+
+/// The single-column event index the `(rune_id, id)` one extends, and the
+/// raw pkScript indexes, dropped at start once their replacements exist.
+pub const SUPERSEDED: [&str; 6] = [
+    "runes_events_rune_id_idx",
+    RAW_PKSCRIPT_INDEXES[0],
+    RAW_PKSCRIPT_INDEXES[1],
+    RAW_PKSCRIPT_INDEXES[2],
+    RAW_PKSCRIPT_INDEXES[3],
+    RAW_PKSCRIPT_INDEXES[4],
+];
 
 /// The balances of the unspent outpoints of `filter`'s rows, per rune and
 /// pkScript.
@@ -148,9 +181,11 @@ pub async fn create_if_missing(pool: &PgPool) -> Result<bool, sqlx::Error> {
             .await?;
         let mut announced = false;
         for (name, sql) in missing_indexes {
-            if name.starts_with("runes_events_") && !announced {
+            if (name.starts_with("runes_events_") || name.starts_with("runes_outpoint_"))
+                && !announced
+            {
                 tracing::info!(
-                    "building runes event indexes, this can take minutes (once, on the first start of this version)"
+                    "building runes event and outpoint indexes, this can take minutes (once, on the first start of this version)"
                 );
                 announced = true;
             }
@@ -166,11 +201,14 @@ pub async fn create_if_missing(pool: &PgPool) -> Result<bool, sqlx::Error> {
     for name in SUPERSEDED {
         if index_exists(pool, name).await? {
             tracing::info!("Dropping index {name}");
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP INDEX CONCURRENTLY IF EXISTS public.{name}"
-            )))
-            .execute(pool)
-            .await?;
+            let sql = if name == RAW_PKSCRIPT_INDEXES[0] {
+                format!(
+                    "ALTER TABLE public.runes_current_balances DROP CONSTRAINT IF EXISTS {name}"
+                )
+            } else {
+                format!("DROP INDEX CONCURRENTLY IF EXISTS public.{name}")
+            };
+            sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
         }
     }
     Ok(missing)
@@ -195,7 +233,7 @@ macro_rules! apply_deltas {
              ), balances AS ( \
                  INSERT INTO runes_current_balances AS c (rune_id, pkscript, balance) \
                  SELECT rune_id, pkscript, delta FROM net \
-                 ON CONFLICT (pkscript, rune_id) DO UPDATE SET balance = c.balance + excluded.balance \
+                 ON CONFLICT (sha256(pkscript), rune_id) DO UPDATE SET balance = c.balance + excluded.balance \
                  RETURNING c.rune_id, c.pkscript, c.balance \
              ), moves AS ( \
                  SELECT b.rune_id, \
@@ -252,7 +290,8 @@ async fn drop_emptied(
         sqlx::query(
             "DELETE FROM runes_current_balances c \
              USING UNNEST($1::text[], $2::bytea[]) AS e(rune_id, pkscript) \
-             WHERE c.rune_id = e.rune_id AND c.pkscript = e.pkscript AND c.balance <= 0",
+             WHERE sha256(c.pkscript) = sha256(e.pkscript) AND c.rune_id = e.rune_id \
+             AND c.pkscript = e.pkscript AND c.balance <= 0",
         )
         .bind(&runes)
         .bind(&pkscripts)

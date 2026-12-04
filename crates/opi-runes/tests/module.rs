@@ -981,6 +981,80 @@ fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|v| v.to_string()).collect()
 }
 
+/// `len` bytes that do not compress, so Postgres stores them at full size
+/// in an index tuple.
+fn incompressible_script(len: usize) -> Vec<u8> {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+/// A rune balance moved to, and then from, a script longer than a btree key
+/// (2704 bytes) is indexed, upserted, deleted and rolled back.
+#[tokio::test]
+async fn a_balance_on_a_script_longer_than_a_btree_key_is_indexed() {
+    with_database("long_script", |name| async move {
+        let mut module = RunesModule::new(config(&name, "regtest"), journal())
+            .await
+            .unwrap();
+        for block in blocks() {
+            module.apply(&block).await.unwrap();
+        }
+        let long = incompressible_script(10_000);
+        use RuneEventKind::*;
+        let to_long = view(
+            4,
+            RuneFeed {
+                events: vec![
+                    located(Input, "4a", outpoint("f0", 1), pk1(), "1:1", 50),
+                    located(Output, "4a", outpoint("4a", 0), long.clone(), "1:1", 50),
+                ],
+                etchings: Vec::new(),
+            },
+        );
+        let from_long = view(
+            5,
+            RuneFeed {
+                events: vec![
+                    located(Input, "5a", outpoint("4a", 0), long.clone(), "1:1", 50),
+                    located(Output, "5a", outpoint("5a", 0), pk1(), "1:1", 50),
+                ],
+                etchings: Vec::new(),
+            },
+        );
+        let mut conn = connect(&name).await;
+        module.apply(&to_long).await.unwrap();
+        assert_eq!(balance_of(&mut conn, &long).await.as_deref(), Some("50"));
+        module.apply(&from_long).await.unwrap();
+        assert_eq!(balance_of(&mut conn, &long).await, None);
+        module.rollback_to(4).await.unwrap();
+        assert_eq!(balance_of(&mut conn, &long).await.as_deref(), Some("50"));
+        module.rollback_to(3).await.unwrap();
+        assert_eq!(balance_of(&mut conn, &long).await, None);
+        module.apply(&to_long).await.unwrap();
+        assert_eq!(balance_of(&mut conn, &long).await.as_deref(), Some("50"));
+    })
+    .await;
+}
+
+/// `pkscript`'s current balance of rune `1:1`.
+async fn balance_of(conn: &mut PgConnection, pkscript: &[u8]) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT balance::text FROM runes_current_balances \
+         WHERE sha256(pkscript) = sha256($1) AND pkscript = $1 AND rune_id = '1:1'",
+    )
+    .bind(pkscript)
+    .fetch_optional(conn)
+    .await
+    .unwrap()
+}
+
 /// The current balances and holder counts follow each block and rollback,
 /// and leave the event hashes as they are.
 #[tokio::test]
@@ -1443,6 +1517,68 @@ async fn holder_tables_and_indexes_are_created_at_start() {
             .await
             .unwrap();
         assert_eq!(holder_state(&mut conn).await, indexed);
+    })
+    .await;
+}
+
+/// A database with the raw pkScript indexes and primary key gets the hashed
+/// ones at start, and the raw ones are dropped; blocks still apply.
+#[tokio::test]
+async fn start_replaces_the_raw_pkscript_indexes_with_hashed_ones() {
+    with_database("raw_pkscript", |name| async move {
+        let mut module = RunesModule::new(config(&name, "regtest"), journal())
+            .await
+            .unwrap();
+        let mut feeds = blocks().into_iter();
+        for block in feeds.by_ref().take(2) {
+            module.apply(&block).await.unwrap();
+        }
+        drop(module);
+        let mut conn = connect(&name).await;
+        let mut raw = String::new();
+        for (index, _) in opi_runes::holders::INDEXES {
+            if index.contains("sha256") {
+                raw.push_str(&format!("DROP INDEX {index};"));
+            }
+        }
+        raw.push_str(
+            "ALTER TABLE runes_current_balances ADD CONSTRAINT runes_current_balances_pk \
+                 PRIMARY KEY (pkscript, rune_id); \
+             CREATE INDEX runes_current_balances_rune_id_balance_idx \
+                 ON runes_current_balances (rune_id, balance, pkscript); \
+             CREATE INDEX runes_events_pkscript_id_idx ON runes_events (pkscript, id); \
+             CREATE INDEX runes_outpoint_to_balances_pkscript_idx \
+                 ON runes_outpoint_to_balances (pkscript);",
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(raw))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut module = RunesModule::new(config(&name, "regtest"), journal())
+            .await
+            .unwrap();
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT indexname::text FROM pg_indexes WHERE tablename LIKE 'runes%' ORDER BY 1",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        for (index, _) in opi_runes::holders::INDEXES {
+            assert!(names.iter().any(|n| n == index), "{index}");
+        }
+        for index in opi_runes::holders::RAW_PKSCRIPT_INDEXES {
+            assert!(!names.iter().any(|n| n == index), "{index}");
+        }
+        for block in feeds {
+            module.apply(&block).await.unwrap();
+        }
+        assert_eq!(
+            holder_state(&mut conn).await,
+            (
+                strings(&["1:1 p1 50", "1:1 p2 650", "3:1 p1 7", "3:1 p2 5"]),
+                strings(&["1:1 2", "3:1 2"])
+            )
+        );
     })
     .await;
 }

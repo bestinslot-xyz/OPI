@@ -758,7 +758,7 @@ struct RunesRuneHolders {
     rune_name: String,
     spaced_rune_name: String,
     divisibility: i32,
-    /// Largest balance first, then by pkScript, descending.
+    /// Largest balance first, then by the pkScript's sha256, descending.
     holders: Vec<RunesRuneHolder>,
     limit: i64,
     has_more: bool,
@@ -779,7 +779,7 @@ fn holders_cursor(text: &str) -> Option<(String, Vec<u8>)> {
 /// A page of a rune's holders, largest balance first.
 ///
 /// A holder is a pkScript with a positive balance of the rune over its
-/// unspent outpoints; ties order by pkScript, descending.
+/// unspent outpoints; ties order by the pkScript's sha256, descending.
 #[utoipa::path(
     get,
     path = "/v1/runes/rune/holders",
@@ -818,14 +818,16 @@ pub async fn rune_holders(
         Some((balance, pkscript)) => (Some(balance.as_str()), Some(pkscript.as_slice())),
         None => (None, None),
     };
-    // A backward range scan of runes_current_balances_rune_id_balance_idx
-    // from the cursor: a page costs the same at any depth.
+    // A backward range scan of
+    // runes_current_balances_rune_id_balance_sha256_idx from the cursor: a
+    // page costs the same at any depth.
     let rows = sqlx::query!(
         r#"select c.pkscript, c.balance::text as "balance!"
             from runes_current_balances c
             where c.rune_id = $1
-              and ($2::text is null or (c.balance, c.pkscript) < ($2::text::numeric, $3::bytea))
-            order by c.balance desc, c.pkscript desc
+              and ($2::text is null
+                   or (c.balance, sha256(c.pkscript)) < ($2::text::numeric, sha256($3::bytea)))
+            order by c.balance desc, sha256(c.pkscript) desc
             limit $4;"#,
         rune.rune_id,
         after_balance,
@@ -961,15 +963,15 @@ pub async fn wallet_balances(
         Wallet::Address(address) => (Some(address), None),
         Wallet::PkScript(pkscript) => (None, Some(pkscript)),
     };
-    // The wallet's rows come through the primary key of
-    // runes_current_balances, (pkscript, rune_id); a page sorts the
+    // The wallet's rows come through
+    // runes_current_balances_pkscript_sha256_rune_id_idx; a page sorts the
     // wallet's runes. An address that resolves to no pkScript matches none.
     let rows = sqlx::query!(
         r#"select c.rune_id, e.rune_name, e.spacers, e."number"::text as "number!",
                 e.divisibility, e.symbol, c.balance::text as "balance!"
             from runes_current_balances c
             join runes_id_to_entry e on e.rune_id = c.rune_id
-            where c.pkscript = $1
+            where sha256(c.pkscript) = sha256($1) and c.pkscript = $1
               and ($2::text is null or e."number" > $2::text::numeric)
             order by e."number" asc
             limit $3;"#,

@@ -510,8 +510,9 @@ pub async fn wallet_events(
         Wallet::Address(address) => (Some(address), None),
         Wallet::PkScript(pkscript) => (None, Some(pkscript)),
     };
-    // runes_events_pkscript_id_idx, read backwards from the cursor, bounded
-    // as a (pkscript, id) range as the rune feed is. The type and rune
+    // runes_events_pkscript_sha256_id_idx, read backwards from the cursor,
+    // bounded as a (sha256(pkscript), id) range as the rune feed is, and
+    // matched on the script itself. The type and rune
     // filters apply to the wallet's rows the scan reads, so a page reads at
     // most the wallet's own events. An address that encodes no pkScript, or
     // filters that keep no event type, keep no event, unread.
@@ -528,10 +529,12 @@ pub async fn wallet_events(
                     e.divisibility as "divisibility?", r.amount::text as "amount!"
                 from (
                     select * from runes_events
-                    where (pkscript, id) < ($1, $3) and (pkscript, id) > ($1, -1)
+                    where (sha256(pkscript), id) < (sha256($1), $3)
+                      and (sha256(pkscript), id) > (sha256($1), -1)
+                      and pkscript = $1
                       and ($2::int4[] is null or event_type = any($2))
                       and ($5::text is null or rune_id = $5)
-                    order by pkscript desc, id desc limit $4
+                    order by sha256(pkscript) desc, id desc limit $4
                 ) r
                 left join runes_block_hashes h on h.block_height = r.block_height
                 left join runes_id_to_entry e on e.rune_id = r.rune_id
