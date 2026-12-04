@@ -948,13 +948,15 @@ async fn wallet_event_rows(
     before: Option<i64>,
     limit: i64,
 ) -> Result<Vec<FeedRow>, ApiError> {
-    // Each table is read through brc20_event_parties'
-    // (sha256(pkscript), event_id) key backwards from the cursor, bounded
-    // as a (sha256(pkscript), event_id) range so the planner walks the key
-    // instead of reading every party row of the wallet, and matched on the
-    // script itself; joined to the events by id, up to the limit. The
-    // filters apply to the joined rows. The id bounds repeat on the events
-    // side so a merge join's scan of the events also starts at the cursor.
+    // A database fills one of the two event tables; the branch of the empty
+    // one stops at its one-time `exists` check. The other reads
+    // brc20_event_parties' (sha256(pkscript), event_id) key backwards from
+    // the cursor, joined to the events by id, up to the limit; the filters
+    // apply to the joined rows. The script itself is matched above the
+    // limit: inside it, its estimate next to the hash's (one row) would turn
+    // the plan into reading and sorting every party row of the wallet. The
+    // id bounds repeat on the events side so a merge join's scan of the
+    // events also starts at the cursor.
     Ok(sqlx::query_as!(
         FeedRow,
         r#"select u.id as "id!", u.block_height as "block_height!", h.block_time as "block_time?",
@@ -965,39 +967,38 @@ async fn wallet_event_rows(
                   where k.tick = u.event ->> 'tick') as "ticker_decimals?",
                 u.event::text as "event!"
             from (
-                (select e.id, e.block_height, e.event_type, e.inscription_id, e.event
+                (select e.id, e.block_height, e.event_type, e.inscription_id, e.event, p.pkscript
                  from brc20_event_parties p
                  join brc20_events e on e.id = p.event_id
-                 where (sha256(p.pkscript), p.event_id)
-                       < (sha256(decode($1, 'hex')), coalesce($3::int8, 9223372036854775807))
-                   and (sha256(p.pkscript), p.event_id)
-                       >= (sha256(decode($1, 'hex')), coalesce($7::int8, 0))
-                   and p.pkscript = decode($1, 'hex')
+                 where exists (select 1 from brc20_events)
+                   and sha256(p.pkscript) = sha256(decode($1, 'hex'))
+                   and p.event_id < coalesce($3::int8, 9223372036854775807)
+                   and p.event_id >= coalesce($7::int8, 0)
                    and ($3::int8 is null or e.id < $3)
                    and ($7::int8 is null or e.id >= $7)
                    and ($2::int4 is null or e.event_type = $2)
                    and ($5::text[] is null or brc20_event_category(e.event_type, e.event) = any($5))
                    and ($6::text is null or $6 in (e.event ->> 'deployer_wallet', e.event ->> 'minted_wallet',
                         e.event ->> 'source_wallet', e.event ->> 'spent_wallet', e.event ->> 'predeployer_wallet'))
-                 order by sha256(p.pkscript) desc, p.event_id desc limit $4)
+                 order by p.event_id desc limit $4)
                 union all
-                (select e.id, e.block_height, e.event_type, e.inscription_id, e.event
+                (select e.id, e.block_height, e.event_type, e.inscription_id, e.event, p.pkscript
                  from brc20_event_parties p
                  join brc20_light_events e on e.id = p.event_id
-                 where (sha256(p.pkscript), p.event_id)
-                       < (sha256(decode($1, 'hex')), coalesce($3::int8, 9223372036854775807))
-                   and (sha256(p.pkscript), p.event_id)
-                       >= (sha256(decode($1, 'hex')), coalesce($7::int8, 0))
-                   and p.pkscript = decode($1, 'hex')
+                 where exists (select 1 from brc20_light_events)
+                   and sha256(p.pkscript) = sha256(decode($1, 'hex'))
+                   and p.event_id < coalesce($3::int8, 9223372036854775807)
+                   and p.event_id >= coalesce($7::int8, 0)
                    and ($3::int8 is null or e.id < $3)
                    and ($7::int8 is null or e.id >= $7)
                    and ($2::int4 is null or e.event_type = $2)
                    and ($5::text[] is null or brc20_event_category(e.event_type, e.event) = any($5))
                    and ($6::text is null or $6 in (e.event ->> 'deployer_wallet', e.event ->> 'minted_wallet',
                         e.event ->> 'source_wallet', e.event ->> 'spent_wallet', e.event ->> 'predeployer_wallet'))
-                 order by sha256(p.pkscript) desc, p.event_id desc limit $4)
+                 order by p.event_id desc limit $4)
             ) u
             left join brc20_block_hashes h on h.block_height = u.block_height
+            where u.pkscript = decode($1, 'hex')
             order by u.id desc
             limit $4;"#,
         filter.key.pkscript,
