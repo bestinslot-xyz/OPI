@@ -25,7 +25,9 @@ CREATE TABLE public.inscriptions_entries (
 CREATE UNIQUE INDEX inscriptions_entries_inscription_id_idx ON public.inscriptions_entries USING btree (inscription_id);
 CREATE UNIQUE INDEX inscriptions_entries_number_idx ON public.inscriptions_entries USING btree ("number");
 CREATE INDEX inscriptions_entries_outpoint_idx ON public.inscriptions_entries USING btree (txid, vout);
-CREATE INDEX inscriptions_entries_pkscript_seq_idx ON public.inscriptions_entries USING btree (pkscript, sequence_number);
+-- a wallet's inscriptions, by the script's SHA-256: a 32-byte key fits btree
+-- for a script of any length
+CREATE INDEX inscriptions_entries_pkscript_sha256_seq_idx ON public.inscriptions_entries USING btree (sha256(pkscript), sequence_number);
 
 -- One row per creation and transfer, holding the location the inscription
 -- moved to. `id` is the block height in its high 32 bits and the move's
@@ -51,8 +53,8 @@ CREATE TABLE public.inscriptions_events (
 );
 -- an inscription's history, and the event after one a wallet received
 CREATE INDEX inscriptions_events_sequence_number_id_idx ON public.inscriptions_events USING btree (sequence_number, id);
--- what a wallet received
-CREATE INDEX inscriptions_events_pkscript_id_idx ON public.inscriptions_events USING btree (pkscript, id);
+-- what a wallet received, by the script's SHA-256
+CREATE INDEX inscriptions_events_pkscript_sha256_id_idx ON public.inscriptions_events USING btree (sha256(pkscript), id);
 
 CREATE TABLE public.inscriptions_block_hashes (
 	id bigserial NOT NULL,

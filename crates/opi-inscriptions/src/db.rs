@@ -28,17 +28,26 @@ const SECONDARY_INDEXES: [(&str, &str); 4] = [
         "CREATE INDEX inscriptions_entries_outpoint_idx ON public.inscriptions_entries USING btree (txid, vout);",
     ),
     (
-        "inscriptions_entries_pkscript_seq_idx",
-        "CREATE INDEX inscriptions_entries_pkscript_seq_idx ON public.inscriptions_entries USING btree (pkscript, sequence_number);",
+        "inscriptions_entries_pkscript_sha256_seq_idx",
+        "CREATE INDEX inscriptions_entries_pkscript_sha256_seq_idx ON public.inscriptions_entries USING btree (sha256(pkscript), sequence_number);",
     ),
     (
         "inscriptions_events_sequence_number_id_idx",
         "CREATE INDEX inscriptions_events_sequence_number_id_idx ON public.inscriptions_events USING btree (sequence_number, id);",
     ),
     (
-        "inscriptions_events_pkscript_id_idx",
-        "CREATE INDEX inscriptions_events_pkscript_id_idx ON public.inscriptions_events USING btree (pkscript, id);",
+        "inscriptions_events_pkscript_sha256_id_idx",
+        "CREATE INDEX inscriptions_events_pkscript_sha256_id_idx ON public.inscriptions_events USING btree (sha256(pkscript), id);",
     ),
+];
+
+/// Indexes on the raw pkScript that `connect` drops: a btree key holds at
+/// most 2704 bytes, and a block that moves an inscription to a longer script
+/// fails against them. The `sha256(pkscript)` indexes above serve the same
+/// reads.
+const RAW_PKSCRIPT_INDEXES: [&str; 2] = [
+    "inscriptions_entries_pkscript_seq_idx",
+    "inscriptions_events_pkscript_id_idx",
 ];
 
 pub struct Db {
@@ -105,8 +114,20 @@ impl Db {
         };
         db.stop_index_builds().await?;
         db.ensure_schema(&config.network_type).await?;
+        db.drop_raw_pkscript_indexes().await?;
         db.ensure_history().await?;
         Ok(db)
+    }
+
+    /// Drops the [`RAW_PKSCRIPT_INDEXES`] the database holds.
+    async fn drop_raw_pkscript_indexes(&self) -> anyhow::Result<()> {
+        for name in RAW_PKSCRIPT_INDEXES {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX IF EXISTS {name}")))
+                .execute(&self.pool)
+                .await
+                .with_context(|| format!("dropping {name}"))?;
+        }
+        Ok(())
     }
 
     /// Reads the history the database keeps from `inscriptions_history`
