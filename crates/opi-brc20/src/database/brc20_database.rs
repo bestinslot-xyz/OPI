@@ -23,8 +23,8 @@ use tokio::sync::Mutex;
 
 use super::{
     bitcoin_rpc_cache::{BitcoinRpcBuffer, BitcoinRpcCache, remove_committed, snapshot_buffer},
-    block_time, event_feed_indexes, evm_addresses, history_window, prog_balances, snapshot_indexes,
-    ticker_holders,
+    block_time, event_feed_indexes, evm_addresses, history_window, pkscript_indexes, prog_balances,
+    snapshot_indexes, ticker_holders,
 };
 use crate::{
     config::{
@@ -271,7 +271,7 @@ async fn delete_parties(
                 FROM {events_table} e
                 CROSS JOIN LATERAL unnest(brc20_event_party_pkscripts(e.event)) AS k
                 WHERE {filter}) d
-         WHERE p.pkscript = d.k AND p.event_id = d.id"
+         WHERE sha256(p.pkscript) = sha256(d.k) AND p.pkscript = d.k AND p.event_id = d.id"
     )))
     .bind(bound)
     .execute(&mut *tx)
@@ -348,7 +348,8 @@ async fn reorg_extra_tables(
             "INSERT INTO brc20_current_balances (pkscript, tick, overall_balance, available_balance, wallet, block_height)
                 SELECT pkscript, tick, overall_balance, available_balance, wallet, block_height
                 FROM brc20_historic_balances
-                WHERE pkscript = $1 AND tick = $2
+                WHERE tick = $2 AND sha256((pkscript)::bytea) = sha256(($1::text)::bytea)
+                  AND pkscript = $1
                 ORDER BY block_height DESC, id DESC LIMIT 1",
             pkscript,
             tick
@@ -508,6 +509,12 @@ impl Brc20Database {
         event_feed_indexes::create_if_missing(&self.client)
             .await
             .map_err(|error| format!("event feed indexes: {error}"))?;
+
+        // The balance upsert's conflict key is one of these, so they exist
+        // before indexing.
+        pkscript_indexes::ensure(&self.client)
+            .await
+            .map_err(|error| format!("pkscript indexes: {error}"))?;
 
         // The switch to a window truncates brc20_historic_balances, so it
         // runs before the snapshot index build starts beside the indexer.
@@ -1131,7 +1138,7 @@ impl Brc20Database {
         {
             sqlx::query!(
                 "INSERT INTO brc20_current_balances (pkscript, wallet, tick, overall_balance, available_balance, block_height) VALUES ($1, $2, $3, $4, $5, $6)
-                     ON CONFLICT (pkscript, tick) 
+                     ON CONFLICT (sha256((pkscript)::bytea), tick)
                      DO UPDATE SET overall_balance = EXCLUDED.overall_balance
                                 , available_balance = EXCLUDED.available_balance
                                 , block_height = EXCLUDED.block_height;",
@@ -1647,7 +1654,7 @@ impl Brc20Database {
                 overall_balance,
                 available_balance
             FROM brc20_historic_balances
-            WHERE pkscript = $1
+            WHERE sha256((pkscript)::bytea) = sha256(($1::text)::bytea) AND pkscript = $1
             ORDER BY tick, block_height DESC, id DESC;",
             pkscript
         )
@@ -1692,7 +1699,8 @@ impl Brc20Database {
             "SELECT 
                 overall_balance, available_balance
                 FROM brc20_historic_balances
-                WHERE pkscript = $1 AND tick = $2
+                WHERE tick = $2 AND sha256((pkscript)::bytea) = sha256(($1::text)::bytea)
+                  AND pkscript = $1
                 ORDER BY block_height DESC, id DESC LIMIT 1;",
             pkscript,
             ticker

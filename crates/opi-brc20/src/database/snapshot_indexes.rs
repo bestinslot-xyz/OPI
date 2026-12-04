@@ -4,9 +4,12 @@
 //! ticker's rows in that order and carries the columns the route reads, so
 //! Postgres reads them with an index-only scan, in order and without a sort.
 //!
-//! - `brc20_historic_balances_tick_pkscript_block_height_id_idx` on
-//!   `(tick, pkscript, block_height DESC, id DESC)`, including `wallet`,
-//!   `overall_balance` and `available_balance`.
+//! - `brc20_historic_balances_tick_sha256_block_height_id_idx` on
+//!   `(tick, sha256(pkscript), block_height DESC, id DESC)`, including
+//!   `wallet`, `overall_balance` and `available_balance`. It keys the
+//!   pkScript by its sha256, since a script can be longer than a btree key;
+//!   the route reads each kept holder's pkScript by `id`. It also serves a
+//!   wallet's latest balance of a ticker.
 //! - `brc20_prog_historical_balances_ticker_wallet_block_height_idx` on
 //!   `(ticker, wallet, block_height DESC)`, including `amount`.
 //!
@@ -17,7 +20,8 @@
 //! A build that failed or was cut off leaves an invalid index, which the next
 //! start drops and builds again; one that another session is still building
 //! is left to it. Once both are valid, the `(tick)` and `(ticker)` indexes,
-//! which they lead with, are dropped.
+//! which they lead with, and the `(tick, pkscript, ...)` index the hashed one
+//! replaces, are dropped.
 
 use {
     sqlx::{Pool, Postgres, Row},
@@ -27,8 +31,8 @@ use {
 /// The indexes by name with their definitions.
 pub const INDEXES: [(&str, &str); 2] = [
     (
-        "brc20_historic_balances_tick_pkscript_block_height_id_idx",
-        "ON public.brc20_historic_balances USING btree (tick, pkscript, block_height DESC, id DESC) INCLUDE (wallet, overall_balance, available_balance)",
+        "brc20_historic_balances_tick_sha256_block_height_id_idx",
+        "ON public.brc20_historic_balances USING btree (tick, sha256((pkscript)::bytea), block_height DESC, id DESC) INCLUDE (wallet, overall_balance, available_balance)",
     ),
     (
         "brc20_prog_historical_balances_ticker_wallet_block_height_idx",
@@ -36,14 +40,16 @@ pub const INDEXES: [(&str, &str); 2] = [
     ),
 ];
 
-/// The `(tick)` and `(ticker)` indexes, dropped once the indexes exist.
-pub const SUPERSEDED: [&str; 2] = [
+/// The `(tick)` and `(ticker)` indexes, and the raw-pkScript one the hashed
+/// index replaces, dropped once the indexes exist.
+pub const SUPERSEDED: [&str; 3] = [
     "brc20_historic_balances_tick_idx",
     "brc20_prog_historical_balances_ticker_idx",
+    "brc20_historic_balances_tick_pkscript_block_height_id_idx",
 ];
 
 /// What the catalog holds for an index.
-enum State {
+pub(crate) enum State {
     Missing,
     Valid,
     /// Invalid, with a build of it running in another session.
@@ -52,7 +58,7 @@ enum State {
     Invalid,
 }
 
-async fn state(pool: &Pool<Postgres>, name: &str) -> Result<State, sqlx::Error> {
+pub(crate) async fn state(pool: &Pool<Postgres>, name: &str) -> Result<State, sqlx::Error> {
     let row = sqlx::query(
         "SELECT i.indisvalid,
                 EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = c.oid)
@@ -153,6 +159,7 @@ mod db_tests {
             "SELECT c.relname::text, i.indisvalid
              FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
              WHERE c.relname IN (
+                 'brc20_historic_balances_tick_sha256_block_height_id_idx',
                  'brc20_historic_balances_tick_pkscript_block_height_id_idx',
                  'brc20_prog_historical_balances_ticker_wallet_block_height_idx',
                  'brc20_historic_balances_tick_idx',
@@ -206,8 +213,10 @@ mod db_tests {
                 // left by a cut-off build, has them and not the superseded
                 // ones after a start.
                 sqlx::raw_sql(
-                    "DROP INDEX brc20_historic_balances_tick_pkscript_block_height_id_idx;
+                    "DROP INDEX brc20_historic_balances_tick_sha256_block_height_id_idx;
                      DROP INDEX brc20_prog_historical_balances_ticker_wallet_block_height_idx;
+                     CREATE INDEX brc20_historic_balances_tick_pkscript_block_height_id_idx
+                         ON public.brc20_historic_balances (tick, pkscript, block_height DESC, id DESC);
                      CREATE INDEX brc20_historic_balances_tick_idx ON public.brc20_historic_balances USING btree (tick);
                      CREATE INDEX brc20_prog_historical_balances_ticker_idx ON public.brc20_prog_historical_balances USING btree (ticker);
                      INSERT INTO brc20_prog_historical_balances (wallet, ticker, amount, block_height)
@@ -229,6 +238,10 @@ mod db_tests {
                     indexes(&pool).await,
                     vec![
                         ("brc20_historic_balances_tick_idx".to_string(), true),
+                        (
+                            "brc20_historic_balances_tick_pkscript_block_height_id_idx".to_string(),
+                            true
+                        ),
                         ("brc20_prog_historical_balances_ticker_idx".to_string(), true),
                         (INDEXES[1].0.to_string(), false),
                     ]

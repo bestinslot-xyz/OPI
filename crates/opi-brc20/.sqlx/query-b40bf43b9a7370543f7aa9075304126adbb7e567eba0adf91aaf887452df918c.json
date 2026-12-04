@@ -1,21 +1,10 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT DISTINCT ON (tick)\n                tick,\n                overall_balance,\n                available_balance\n            FROM brc20_historic_balances\n            WHERE pkscript = $1\n            ORDER BY tick, block_height DESC, id DESC;",
+  "query": "SELECT \n                overall_balance, available_balance\n                FROM brc20_historic_balances\n                WHERE tick = $2 AND sha256((pkscript)::bytea) = sha256(($1::text)::bytea)\n                  AND pkscript = $1\n                ORDER BY block_height DESC, id DESC LIMIT 1;",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "tick",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "brc20_historic_balances",
-            "name": "tick"
-          }
-        }
-      },
-      {
-        "ordinal": 1,
         "name": "overall_balance",
         "type_info": "Numeric",
         "origin": {
@@ -26,7 +15,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 1,
         "name": "available_balance",
         "type_info": "Numeric",
         "origin": {
@@ -39,14 +28,14 @@
     ],
     "parameters": {
       "Left": [
+        "Text",
         "Text"
       ]
     },
     "nullable": [
       false,
-      false,
       false
     ]
   },
-  "hash": "4cefc67aa13ae675f8bc0ba81adbe4926e341db4fb682fa877083cb481fbb0f5"
+  "hash": "b40bf43b9a7370543f7aa9075304126adbb7e567eba0adf91aaf887452df918c"
 }

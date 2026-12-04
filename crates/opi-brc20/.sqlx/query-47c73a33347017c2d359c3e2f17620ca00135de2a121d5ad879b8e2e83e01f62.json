@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO brc20_current_balances (pkscript, wallet, tick, overall_balance, available_balance, block_height) VALUES ($1, $2, $3, $4, $5, $6)\n                     ON CONFLICT (sha256((pkscript)::bytea), tick)\n                     DO UPDATE SET overall_balance = EXCLUDED.overall_balance\n                                , available_balance = EXCLUDED.available_balance\n                                , block_height = EXCLUDED.block_height;",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Numeric",
+        "Numeric",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "47c73a33347017c2d359c3e2f17620ca00135de2a121d5ad879b8e2e83e01f62"
+}

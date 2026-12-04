@@ -111,7 +111,8 @@ pub async fn create_if_missing(pool: &Pool<Postgres>) -> Result<bool, sqlx::Erro
                      WHERE b.tick = m.tick AND b.overall_balance > 0
                        AND b.pkscript <> '6a09425243323050524f47')
              FROM brc20_current_balances m
-             WHERE m.pkscript = '6a09425243323050524f47' AND m.overall_balance > 0
+             WHERE sha256((m.pkscript)::bytea) = sha256('6a09425243323050524f47'::bytea)
+               AND m.pkscript = '6a09425243323050524f47' AND m.overall_balance > 0
              ON CONFLICT (tick) DO UPDATE SET holders = excluded.holders
              WHERE brc20_ticker_holders.holders <> excluded.holders"
         )

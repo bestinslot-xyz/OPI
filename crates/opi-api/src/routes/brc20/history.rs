@@ -16,7 +16,8 @@
 //! with `has_more`. Row ids grow with the block height (a reorg rewinds the
 //! id sequence with the blocks), so the rows below `before_id` are those
 //! at or below its block; each page is a backward range scan of the
-//! `(pkscript, tick, block_height)` index from that block.
+//! `(tick, sha256(pkscript), block_height DESC, id DESC)` index from that
+//! block.
 
 use {
     super::{
@@ -168,7 +169,8 @@ pub async fn balance_history(
                         b.available_balance::text as "available_balance!"
                     from brc20_historic_balances b
                     left join brc20_block_hashes h on h.block_height = b.block_height
-                    where b.pkscript = $1 and b.tick = $2
+                    where b.tick = $2
+                      and sha256((b.pkscript)::bytea) = sha256(($1::text)::bytea) and b.pkscript = $1
                       and ($3::text is null or b.wallet = $3)
                       and ($4::int8 is null or (b.block_height <= $5 and b.id < $4))
                     order by b.block_height desc, b.id desc

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO brc20_current_balances (pkscript, tick, overall_balance, available_balance, wallet, block_height)\n                SELECT pkscript, tick, overall_balance, available_balance, wallet, block_height\n                FROM brc20_historic_balances\n                WHERE tick = $2 AND sha256((pkscript)::bytea) = sha256(($1::text)::bytea)\n                  AND pkscript = $1\n                ORDER BY block_height DESC, id DESC LIMIT 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ee3fb717c90dbb077ca7e007da2ecf28601f07ce4fc13560f78d77d08e4b07d2"
+}

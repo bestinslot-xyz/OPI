@@ -568,18 +568,21 @@ async fn write_rows(
     }
     // Each side takes, per holder, its latest row at or below the height,
     // then keeps the positive balances; `m` and the select are those of
-    // the holders route.
+    // the holders route. The BRC20 side walks the snapshot index, keyed by
+    // the pkScript's sha256, and reads each kept holder's pkScript by id.
     let mut rows = sqlx::query_as!(
         HolderRow,
         r#"with bl as (
-                select distinct on (pkscript) pkscript, wallet, overall_balance, available_balance
+                select distinct on (sha256((pkscript)::bytea)) id, wallet, overall_balance, available_balance
                 from brc20_historic_balances
-                where tick = $1 and block_height <= $3 and pkscript <> $2
-                order by pkscript, block_height desc, id desc
+                where tick = $1 and block_height <= $3
+                  and sha256((pkscript)::bytea) <> sha256(($2::text)::bytea)
+                order by sha256((pkscript)::bytea), block_height desc, id desc
             ), b as (
-                select pkscript, nullif(wallet, '') as wallet, overall_balance, available_balance
+                select h.pkscript, nullif(bl.wallet, '') as wallet, bl.overall_balance, bl.available_balance
                 from bl
-                where overall_balance > 0
+                join brc20_historic_balances h on h.id = bl.id
+                where bl.overall_balance > 0
             ), pl as (
                 select distinct on (wallet) wallet, amount
                 from brc20_prog_historical_balances

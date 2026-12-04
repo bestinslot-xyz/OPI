@@ -50,7 +50,7 @@
 //! Every page costs the same at any depth: an index range scan from the
 //! cursor. A ticker's events come from `(tick, id)` indexes, with one per
 //! rare category (`deploy`, `wrap`, `unwrap`); a wallet's from
-//! `brc20_event_parties`, keyed by `(pkscript, event_id)`; the network-wide
+//! `brc20_event_parties`, keyed by `(sha256(pkscript), event_id)`; the network-wide
 //! list from `(id)` indexes per rare category. A filter without its own
 //! index (a ticker's or a wallet's `mint` page, say) reads the rows until
 //! the page fills.
@@ -948,8 +948,8 @@ async fn wallet_event_rows(
     before: Option<i64>,
     limit: i64,
 ) -> Result<Vec<FeedRow>, ApiError> {
-    // Each table is read through brc20_event_parties' (pkscript, event_id)
-    // key backwards from the cursor, joined to the events by id, up to the
+    // Each table is read through brc20_event_parties'
+    // (sha256(pkscript), event_id) key backwards from the cursor, joined to the events by id, up to the
     // limit; the filters apply to the joined rows. The id bounds repeat on
     // the events side so a merge join's scan of the events also starts at
     // the cursor.
@@ -966,7 +966,7 @@ async fn wallet_event_rows(
                 (select e.id, e.block_height, e.event_type, e.inscription_id, e.event
                  from brc20_event_parties p
                  join brc20_events e on e.id = p.event_id
-                 where p.pkscript = decode($1, 'hex')
+                 where sha256(p.pkscript) = sha256(decode($1, 'hex')) and p.pkscript = decode($1, 'hex')
                    and ($3::int8 is null or p.event_id < $3)
                    and ($7::int8 is null or p.event_id >= $7)
                    and ($3::int8 is null or e.id < $3)
@@ -980,7 +980,7 @@ async fn wallet_event_rows(
                 (select e.id, e.block_height, e.event_type, e.inscription_id, e.event
                  from brc20_event_parties p
                  join brc20_light_events e on e.id = p.event_id
-                 where p.pkscript = decode($1, 'hex')
+                 where sha256(p.pkscript) = sha256(decode($1, 'hex')) and p.pkscript = decode($1, 'hex')
                    and ($3::int8 is null or p.event_id < $3)
                    and ($7::int8 is null or p.event_id >= $7)
                    and ($3::int8 is null or e.id < $3)
@@ -1021,7 +1021,7 @@ async fn wallet_event_count(
                 (select e.id
                  from brc20_event_parties p
                  join brc20_events e on e.id = p.event_id
-                 where p.pkscript = decode($1, 'hex')
+                 where sha256(p.pkscript) = sha256(decode($1, 'hex')) and p.pkscript = decode($1, 'hex')
                    and p.event_id >= $3 and p.event_id < $4
                    and e.id >= $3 and e.id < $4
                    and ($2::int4 is null or e.event_type = $2)
@@ -1032,7 +1032,7 @@ async fn wallet_event_count(
                 (select e.id
                  from brc20_event_parties p
                  join brc20_light_events e on e.id = p.event_id
-                 where p.pkscript = decode($1, 'hex')
+                 where sha256(p.pkscript) = sha256(decode($1, 'hex')) and p.pkscript = decode($1, 'hex')
                    and p.event_id >= $3 and p.event_id < $4
                    and e.id >= $3 and e.id < $4
                    and ($2::int4 is null or e.event_type = $2)
