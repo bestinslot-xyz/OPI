@@ -5,6 +5,10 @@
 //! `/v1/utxos/wallet` (see [`utxos`]) when utxos is enabled, then
 //! finalhandler's 404 for anything else.
 //!
+//! A route other than the [`UNTIMED_ROUTES`] that takes longer than
+//! API_REQUEST_TIMEOUT_MS to produce its answer answers 503 (see
+//! [`RouteSettings::request_timeout`]).
+//!
 //! Every route is registered with `.routes(routes!(handler))`, which adds
 //! the handler's `#[utoipa::path]` operation to the OpenAPI document (see
 //! [`openapi`](crate::openapi)). A module registers through
@@ -40,9 +44,10 @@ use {
     },
     axum::{
         Router,
-        extract::{OriginalUri, State},
+        extract::{MatchedPath, OriginalUri, Request, State},
         http::Method,
-        response::Response,
+        middleware::{self, Next},
+        response::{IntoResponse, Response},
         routing::any,
     },
     futures::{StreamExt, stream::FuturesUnordered},
@@ -68,6 +73,9 @@ fn no_row(field: &str) -> JsError {
 pub struct RouteSettings {
     /// How long a holders snapshot may stream (API_SNAPSHOT_TIMEOUT_MS).
     pub snapshot_timeout: Duration,
+    /// How long any other route may take to produce its answer
+    /// (API_REQUEST_TIMEOUT_MS); `None` for no limit.
+    pub request_timeout: Option<Duration>,
     /// The push feed's settings (`STREAM_*`).
     pub stream: StreamSettings,
     /// The signal that ends every stream of `/v1/stream`.
@@ -80,6 +88,7 @@ impl Default for RouteSettings {
     fn default() -> Self {
         RouteSettings {
             snapshot_timeout: Duration::from_millis(600_000),
+            request_timeout: Some(Duration::from_millis(60_000)),
             stream: StreamSettings::default(),
             stream_stop: StreamStop::never(),
             mempool: None,
@@ -196,14 +205,43 @@ pub fn app(
         };
         router = router.routes(routes!(utxos::wallet).with_state(wallets));
     }
-    let (router, mut api) = router.split_for_parts();
+    let (mut router, mut api) = router.split_for_parts();
     openapi::finish(&mut api);
     spec.set(api.to_json().expect("the document serializes"))
         .expect("the document is set once");
+    if let Some(limit) = settings.request_timeout {
+        router = router.route_layer(middleware::from_fn_with_state(limit, request_timeout));
+    }
     let router = router
         .fallback(express_404)
         .method_not_allowed_fallback(express_404);
     (router, api)
+}
+
+/// The routes that keep their own time limits: the push feed streams for as
+/// long as its client stays, and a holders snapshot runs for up to
+/// API_SNAPSHOT_TIMEOUT_MS.
+pub const UNTIMED_ROUTES: [&str; 2] = ["/v1/stream", "/v1/brc20/ticker/holders/snapshot"];
+
+/// The answer to a request that takes longer than API_REQUEST_TIMEOUT_MS.
+pub const TIMED_OUT: &str = "request timed out";
+
+/// Runs the request's route for up to `limit`, then answers
+/// `503 {"error":"request timed out","result":null}`. The
+/// [`UNTIMED_ROUTES`] run without it. The limit covers producing the
+/// answer's status and headers; a streamed body runs on.
+async fn request_timeout(State(limit): State<Duration>, request: Request, next: Next) -> Response {
+    let untimed = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| UNTIMED_ROUTES.contains(&path.as_str()));
+    if untimed {
+        return next.run(request).await;
+    }
+    match tokio::time::timeout(limit, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => Reply::error(503, TIMED_OUT).into_response(),
+    }
 }
 
 /// finalhandler's 404, naming the method and the path the client sent.
@@ -275,4 +313,59 @@ async fn status(State(dbs): State<Arc<Vec<(Module, Db)>>>) -> Reply {
         "error" => JsValue::Null,
         "result" => js_object! { "modules" => modules },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        axum::{
+            body::{Body, to_bytes},
+            routing::get,
+        },
+        tower::ServiceExt,
+    };
+
+    async fn answer(app: &Router, path: &str) -> (u16, String) {
+        let request = axum::http::Request::builder()
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_route_past_the_request_timeout_answers_503_unless_it_keeps_its_own_limit() {
+        let slow = || async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            "done"
+        };
+        let app = Router::new()
+            .route("/v1/slow", get(slow))
+            .route("/v1/fast", get(|| async { "ok" }))
+            .route(UNTIMED_ROUTES[0], get(slow))
+            .route(UNTIMED_ROUTES[1], get(slow))
+            .route_layer(middleware::from_fn_with_state(
+                Duration::from_millis(50),
+                request_timeout,
+            ));
+        assert_eq!(
+            answer(&app, "/v1/slow").await,
+            (
+                503,
+                r#"{"error":"request timed out","result":null}"#.to_string()
+            )
+        );
+        assert_eq!(answer(&app, "/v1/fast").await, (200, "ok".to_string()));
+        for path in UNTIMED_ROUTES {
+            assert_eq!(
+                answer(&app, path).await,
+                (200, "done".to_string()),
+                "{path}"
+            );
+        }
+    }
 }

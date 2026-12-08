@@ -271,6 +271,7 @@ fn load_config_reads_prefixed_and_unprefixed_db_variables() {
             ssl: true,
             max: 3.0,
             connection_timeout_ms: 5000,
+            statement_timeout_ms: 30000.0,
         }
     );
     assert_eq!(
@@ -285,8 +286,68 @@ fn load_config_reads_prefixed_and_unprefixed_db_variables() {
             ssl: false,
             max: 3.0,
             connection_timeout_ms: 5000,
+            statement_timeout_ms: 30000.0,
         }
     );
+}
+
+#[test]
+fn the_statement_timeout_defaults_to_thirty_seconds_and_zero_sets_none() {
+    let config = load_config(env(&[("DB_DATABASE", "b")])).unwrap();
+    let db = config.db(Module::Brc20).unwrap();
+    assert_eq!(db.statement_timeout_ms().unwrap(), 30_000);
+    for (value, ms) in [("0", 0), ("1500", 1500), ("2147483647", 2_147_483_647)] {
+        let config = load_config(env(&[
+            ("DB_DATABASE", "b"),
+            ("DB_STATEMENT_TIMEOUT_MS", value),
+        ]))
+        .unwrap();
+        assert_eq!(
+            config
+                .db(Module::Brc20)
+                .unwrap()
+                .statement_timeout_ms()
+                .unwrap(),
+            ms
+        );
+    }
+    for bad in ["-1", "x", "2147483648"] {
+        let config = load_config(env(&[
+            ("DB_DATABASE", "b"),
+            ("DB_STATEMENT_TIMEOUT_MS", bad),
+        ]))
+        .unwrap();
+        assert!(
+            err(config.validate()).contains("DB_STATEMENT_TIMEOUT_MS"),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn the_request_timeout_defaults_to_a_minute_and_zero_sets_none() {
+    let config = load_config(env(&[("DB_DATABASE", "b")])).unwrap();
+    assert_eq!(
+        config.request_timeout().unwrap(),
+        Some(std::time::Duration::from_secs(60))
+    );
+    let config = load_config(env(&[
+        ("DB_DATABASE", "b"),
+        ("API_REQUEST_TIMEOUT_MS", "0"),
+    ]))
+    .unwrap();
+    assert_eq!(config.request_timeout().unwrap(), None);
+    for bad in ["-5", "x"] {
+        let config = load_config(env(&[
+            ("DB_DATABASE", "b"),
+            ("API_REQUEST_TIMEOUT_MS", bad),
+        ]))
+        .unwrap();
+        assert!(
+            err(config.validate()).contains("API_REQUEST_TIMEOUT_MS"),
+            "{bad}"
+        );
+    }
 }
 
 #[test]

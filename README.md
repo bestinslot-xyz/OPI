@@ -1691,6 +1691,7 @@ win, and a missing file is ignored.
 | `OPI_ENV_FILE` | alternative `.env` path; only works as a process environment variable |
 | `DB_*`, `BITMAP_DB_*`, `SNS_DB_*`, `RUNES_DB_*`, `INSCRIPTIONS_DB_*` | the module databases; the database name is required for each enabled module |
 | `DB_MAX_CONNECTIONS` | maximum connections per module database pool, default `10` |
+| `DB_STATEMENT_TIMEOUT_MS` | the Postgres `statement_timeout` of every API database connection, in milliseconds, default `30000`; `0` sets none. A holders snapshot runs with `API_SNAPSHOT_TIMEOUT_MS` instead |
 | `API_HOST` | listen address, default `127.0.0.1` |
 | `API_PORT` | listen port, default `8000` |
 | `API_TRUSTED_PROXY_CNT` | number of trusted proxies (such as nginx) in front of the API, default `0` |
@@ -1698,6 +1699,7 @@ win, and a missing file is ignored.
 | `RATE_LIMIT_WINDOW_MS` | rate limit window in milliseconds, default `900000` |
 | `RATE_LIMIT_MAX` | requests per client per window, default `100` |
 | `API_SNAPSHOT_TIMEOUT_MS` | how long a holders snapshot may stream, in milliseconds, default `600000` |
+| `API_REQUEST_TIMEOUT_MS` | how long any other route may take to produce its answer before it answers `503 {"error":"request timed out","result":null}`, in milliseconds, default `60000`; `0` sets none. `/v1/stream` and the holders snapshot keep their own limits |
 | `STREAM_POLL_MS` | how often each module's block hashes are read for the push feed, in milliseconds, from 10, default `1000` |
 | `STREAM_DEFAULT_CONFIRMATIONS` | the confirmations of a stream that names none, default `1` |
 | `STREAM_MAX_CONFIRMATIONS` | the most confirmations a stream may ask for, at most `1000`, default `100` |

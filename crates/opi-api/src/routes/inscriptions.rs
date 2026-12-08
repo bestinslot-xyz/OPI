@@ -24,7 +24,9 @@
 //! sat's offset in the output, and `pkscript` the output's script in hex.
 //! `address` derives from the pkScript and the database's network, and an
 //! `address` parameter resolves to the pkScript it encodes (see
-//! [`super::address`]).
+//! [`super::address`]). `content_type` and `media_type` are cut to at most
+//! [`MAX_RENDERED_CONTENT_TYPE`] bytes. An output's list holds at most
+//! [`MAX_INSCRIPTIONS_PER_OUTPOINT`] inscriptions.
 
 mod history;
 pub(super) mod outputs;
@@ -45,15 +47,16 @@ use {
         js::{JsObject, JsValue},
         js_object,
         openapi::{self, Answer, ErrorBody, LimitParam},
-        reply::{ApiError, Reply},
+        reply::{ApiError, BatchAnswer, Reply},
     },
     axum::{
         body::Bytes,
         extract::{State, rejection::BytesRejection},
+        response::{IntoResponse, Response},
     },
     serde_json::json,
     sqlx::{PgConnection, Postgres, Transaction},
-    std::collections::HashMap,
+    std::collections::{HashMap, HashSet},
     utoipa::{IntoParams, PartialSchema, ToSchema, openapi::RefOr, openapi::schema::Schema},
     utoipa_axum::routes,
 };
@@ -99,10 +102,12 @@ pub(super) struct Inscription {
     number: i64,
     /// ord's sequence number, the inscription's place in creation order.
     sequence_number: i64,
-    /// The envelope's content type as inscribed; null without one.
+    /// The envelope's content type as inscribed, at most its first 256
+    /// bytes; null without one.
     #[schema(nullable)]
     content_type: String,
-    /// `content_type` lowercased without parameters; null without one.
+    /// `content_type` lowercased without parameters, at most its first 256
+    /// bytes; null without one.
     #[schema(nullable)]
     media_type: String,
     /// ord's charm bitfield.
@@ -151,14 +156,32 @@ pub(super) struct EntryRow {
     pub network: String,
 }
 
+/// The longest `content_type` or `media_type` an answer carries, in bytes.
+pub const MAX_RENDERED_CONTENT_TYPE: usize = 256;
+
+/// A stored content or media type as an answer carries it: cut to at most
+/// [`MAX_RENDERED_CONTENT_TYPE`] bytes, at a character boundary.
+pub fn rendered_content_type(text: Option<String>) -> Option<String> {
+    text.map(|mut text| {
+        if text.len() > MAX_RENDERED_CONTENT_TYPE {
+            let mut end = MAX_RENDERED_CONTENT_TYPE;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        text
+    })
+}
+
 impl EntryRow {
     pub fn into_object(self) -> JsObject {
         js_object! {
             "inscription_id" => self.inscription_id,
             "number" => self.number as f64,
             "sequence_number" => self.sequence_number as f64,
-            "content_type" => self.content_type,
-            "media_type" => self.media_type,
+            "content_type" => rendered_content_type(self.content_type),
+            "media_type" => rendered_content_type(self.media_type),
             "charms" => self.charms,
             "cursed" => self.number < 0,
             "outpoint" => self.outpoint,
@@ -181,15 +204,18 @@ pub(super) async fn network_in(conn: &mut PgConnection) -> Result<String, ApiErr
     .unwrap_or_default())
 }
 
-/// The txids and vouts of `outpoints`, each read by [`parse_outpoint`]; an
-/// outpoint whose vout is above `i32::MAX` names no stored output and is
-/// left out.
+/// The txids and vouts of the distinct `outpoints`, in the order each first
+/// appears, each read by [`parse_outpoint`], the vout as the int4 the
+/// indexer stores: the u32's bit pattern, so the null outpoint's
+/// `4294967295` reads as -1.
 fn outpoint_columns(outpoints: &[String]) -> (Vec<Vec<u8>>, Vec<i32>) {
+    let mut seen = HashSet::new();
     outpoints
         .iter()
+        .filter(|outpoint| seen.insert(outpoint.as_str()))
         .filter_map(|outpoint| {
             let (txid, vout) = outpoint.split_once(':')?;
-            Some((hex::decode(txid).ok()?, vout.parse::<i32>().ok()?))
+            Some((hex::decode(txid).ok()?, vout.parse::<u32>().ok()? as i32))
         })
         .unzip()
 }
@@ -213,37 +239,47 @@ pub(super) async fn indexed_height(conn: &mut PgConnection) -> Result<Option<i32
     )
 }
 
-/// The inscriptions on `outpoints`, by outpoint, then offset, then sequence
-/// number.
+/// The most inscriptions an answer lists on one outpoint: the first ones by
+/// offset, then sequence number.
+pub const MAX_INSCRIPTIONS_PER_OUTPOINT: i64 = 1000;
+
+/// The inscriptions on the distinct `outpoints`, by outpoint, then offset,
+/// then sequence number, at most [`MAX_INSCRIPTIONS_PER_OUTPOINT`] per
+/// outpoint.
 pub(super) async fn entries_on(
     conn: &mut PgConnection,
     outpoints: &[String],
 ) -> Result<Vec<EntryRow>, ApiError> {
     let (txids, vouts) = outpoint_columns(outpoints);
-    // inscriptions_entries_outpoint_idx
+    // inscriptions_entries_outpoint_idx, per outpoint
     Ok(sqlx::query_as!(
         EntryRow,
-        r#"select e.sequence_number, e.inscription_id, e."number", e.content_type, e.media_type,
-                e.charms, encode(e.txid, 'hex') || ':' || e.vout as "outpoint!", e."offset",
-                e.pkscript, e.genesis_height, e.last_moved_height,
+        r#"select e.sequence_number as "sequence_number!", e.inscription_id as "inscription_id!",
+                e."number" as "number!", e.content_type as "content_type?",
+                e.media_type as "media_type?", e.charms as "charms!",
+                encode(e.txid, 'hex') || ':' || (e.vout::int8 & 4294967295) as "outpoint!",
+                e."offset" as "offset!", e.pkscript as "pkscript!",
+                e.genesis_height as "genesis_height!", e.last_moved_height as "last_moved_height!",
                 n.network_type as "network!"
-            from inscriptions_entries e
+            from unnest($1::bytea[], $2::int4[]) as w(txid, vout)
+            cross join lateral (
+                select * from inscriptions_entries x
+                where x.txid = w.txid and x.vout = w.vout
+                order by x."offset", x.sequence_number
+                limit $3) e
             cross join (select network_type from inscriptions_network_type limit 1) n
-            where (e.txid, e.vout) in (select * from unnest($1::bytea[], $2::int4[]))
             order by e.txid, e.vout, e."offset", e.sequence_number;"#,
         &txids,
         &vouts,
+        MAX_INSCRIPTIONS_PER_OUTPOINT,
     )
     .fetch_all(conn)
     .await?)
 }
 
-/// The inscriptions of each of `outpoints`, in its order (a repeated
-/// outpoint answers each time), as `(outpoint, inscriptions)`.
-pub(super) fn group_by_outpoint(
-    outpoints: &[String],
-    rows: Vec<EntryRow>,
-) -> Vec<(String, Vec<JsValue>)> {
+/// The inscriptions of each outpoint `rows` holds, by outpoint, in the rows'
+/// order.
+pub(super) fn by_outpoint(rows: Vec<EntryRow>) -> HashMap<String, Vec<JsValue>> {
     let mut by_outpoint: HashMap<String, Vec<JsValue>> = HashMap::new();
     for row in rows {
         by_outpoint
@@ -251,13 +287,7 @@ pub(super) fn group_by_outpoint(
             .or_default()
             .push(row.into_object().into());
     }
-    outpoints
-        .iter()
-        .map(|outpoint| {
-            let inscriptions = by_outpoint.get(outpoint).cloned().unwrap_or_default();
-            (outpoint.clone(), inscriptions)
-        })
-        .collect()
+    by_outpoint
 }
 
 fn is_hex_txid(text: &str) -> bool {
@@ -438,10 +468,12 @@ pub(in crate::routes) struct InscriptionsEvent {
     /// Whether `number` is negative; null as `number` is.
     #[schema(nullable)]
     cursed: bool,
-    /// The envelope's content type as inscribed; null without one.
+    /// The envelope's content type as inscribed, at most its first 256
+    /// bytes; null without one.
     #[schema(nullable)]
     content_type: String,
-    /// `content_type` lowercased without parameters; null without one.
+    /// `content_type` lowercased without parameters, at most its first 256
+    /// bytes; null without one.
     #[schema(nullable)]
     media_type: String,
     /// The output a transfer moved the inscription from; null for a
@@ -501,9 +533,9 @@ pub(in crate::routes) async fn block_events(
         r#"select v.id, v.prev_id, v.sequence_number, e.inscription_id,
                 e."number", e.content_type as "content_type?",
                 e.media_type as "media_type?",
-                encode(p.txid, 'hex') || ':' || p.vout as "old_outpoint?",
+                encode(p.txid, 'hex') || ':' || (p.vout::int8 & 4294967295) as "old_outpoint?",
                 p."offset" as "old_offset?", p.pkscript as "old_pkscript?",
-                encode(v.txid, 'hex') || ':' || v.vout as "new_outpoint!",
+                encode(v.txid, 'hex') || ':' || (v.vout::int8 & 4294967295) as "new_outpoint!",
                 v."offset" as new_offset, v.pkscript as new_pkscript,
                 n.network_type as "network_type!"
             from inscriptions_events v
@@ -541,8 +573,8 @@ pub(in crate::routes) async fn block_events(
                 "inscription_id" => row.inscription_id,
                 "number" => row.number as f64,
                 "cursed" => row.number < 0,
-                "content_type" => row.content_type,
-                "media_type" => row.media_type,
+                "content_type" => rendered_content_type(row.content_type),
+                "media_type" => rendered_content_type(row.media_type),
                 "old_outpoint" => row.old_outpoint,
                 "old_offset" => row.old_offset.map(|n| n as f64),
                 "old_pkscript" => row.old_pkscript.as_deref().map(hex::encode),
@@ -640,7 +672,7 @@ async fn inscription(State(db): State<Db>, JsQuery(query): JsQuery) -> Result<Re
     let row = sqlx::query_as!(
         EntryRow,
         r#"select e.sequence_number, e.inscription_id, e."number", e.content_type, e.media_type,
-                e.charms, encode(e.txid, 'hex') || ':' || e.vout as "outpoint!", e."offset",
+                e.charms, encode(e.txid, 'hex') || ':' || (e.vout::int8 & 4294967295) as "outpoint!", e."offset",
                 e.pkscript, e.genesis_height, e.last_moved_height,
                 n.network_type as "network!"
             from inscriptions_entries e
@@ -880,7 +912,7 @@ async fn wallet(State(db): State<Db>, JsQuery(query): JsQuery) -> Result<Reply, 
                 EntryRow,
                 r#"select e.sequence_number, e.inscription_id, e."number", e.content_type,
                         e.media_type, e.charms,
-                        encode(e.txid, 'hex') || ':' || e.vout as "outpoint!", e."offset",
+                        encode(e.txid, 'hex') || ':' || (e.vout::int8 & 4294967295) as "outpoint!", e."offset",
                         e.pkscript, e.genesis_height, e.last_moved_height,
                         $9::text as "network!"
                     from inscriptions_entries e
@@ -952,8 +984,8 @@ struct OutpointParam {
 pub(super) struct OutpointInscriptions {
     /// The outpoint, lowercase.
     outpoint: String,
-    /// By offset, then sequence number; empty for an output without
-    /// inscriptions.
+    /// By offset, then sequence number, the first 1000; empty for an output
+    /// without inscriptions.
     inscriptions: Vec<Inscription>,
 }
 
@@ -1035,30 +1067,27 @@ async fn outpoint(State(db): State<Db>, JsQuery(query): JsQuery) -> Result<Reply
 async fn outpoints(
     State(db): State<Db>,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Reply, ApiError> {
+) -> Result<Response, ApiError> {
     let outpoints = match batch_outpoints(body) {
         Ok(outpoints) => outpoints,
-        Err(reply) => return Ok(reply),
+        Err(reply) => return Ok(reply.into_response()),
     };
     let mut tx = snapshot(&db).await?;
     let height = indexed_height(&mut tx).await?;
     let rows = entries_on(&mut tx, &outpoints).await?;
     tx.commit().await?;
-    let entries: Vec<JsValue> = group_by_outpoint(&outpoints, rows)
-        .into_iter()
-        .map(|(outpoint, inscriptions)| {
+    let mut inscriptions_of = by_outpoint(rows);
+    Ok(BatchAnswer::new(
+        "outpoints",
+        &outpoints,
+        |outpoint| {
             js_object! {
-                "outpoint" => outpoint,
-                "inscriptions" => inscriptions,
+                "outpoint" => outpoint.as_str(),
+                "inscriptions" => inscriptions_of.remove(outpoint).unwrap_or_default(),
             }
             .into()
-        })
-        .collect();
-    Ok(Reply::send_json(js_object! {
-        "error" => JsValue::Null,
-        "result" => js_object! {
-            "outpoints" => entries,
-            "indexed_height" => height,
         },
-    }))
+        js_object! { "indexed_height" => height },
+    )
+    .into_response())
 }

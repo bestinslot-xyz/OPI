@@ -1,5 +1,5 @@
 use anyhow::{Context, bail};
-use opi_core::{BlockRef, metrics::PoolStats};
+use opi_core::{BATCH_BYTES, BlockRef, ROW_BYTES, byte_chunks, metrics::PoolStats};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
@@ -241,15 +241,24 @@ impl Db {
     }
 }
 
-/// Inserts `outputs`. A repeated outpoint (the two BIP30 duplicate coinbases)
-/// replaces the stored output, as bitcoind replaces it.
+/// Inserts `outputs`, in statements of at most [`BATCH_BYTES`]. A repeated
+/// outpoint (the two BIP30 duplicate coinbases) replaces the stored output,
+/// as bitcoind replaces it.
 async fn insert_outputs(
     tx: &mut Transaction<'_, Postgres>,
     outputs: &[Output],
 ) -> anyhow::Result<()> {
-    if outputs.is_empty() {
-        return Ok(());
+    let row_bytes = |output: &Output| ROW_BYTES + output.pkscript.len();
+    for chunk in byte_chunks(outputs, BATCH_BYTES, row_bytes) {
+        insert_output_rows(tx, chunk).await?;
     }
+    Ok(())
+}
+
+async fn insert_output_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    outputs: &[Output],
+) -> anyhow::Result<()> {
     let mut txids = Vec::with_capacity(outputs.len());
     let mut vouts = Vec::with_capacity(outputs.len());
     let mut values = Vec::with_capacity(outputs.len());
@@ -262,7 +271,7 @@ async fn insert_outputs(
         values.push(output.value as i64);
         heights.push(output.height as i32);
         coinbases.push(output.coinbase);
-        pkscripts.push(output.pkscript.clone());
+        pkscripts.push(&output.pkscript[..]);
     }
     sqlx::query(
         "INSERT INTO utxos (txid, vout, value, height, coinbase, pkscript) \

@@ -77,7 +77,8 @@ pub fn first_event_id(height: i64) -> i64 {
 }
 
 /// Splits a `txid:vout` outpoint into the 32 bytes its txid hex spells and
-/// its vout.
+/// its vout. The vout is a u32 stored in an int4 by its bit pattern, so the
+/// null outpoint's `4294967295`, where lost sats sit, is stored as -1.
 pub fn split_outpoint(outpoint: &str) -> anyhow::Result<(Vec<u8>, i32)> {
     let invalid = || anyhow::anyhow!("invalid outpoint {outpoint}");
     let (txid, vout) = outpoint.split_once(':').ok_or_else(invalid)?;
@@ -85,8 +86,8 @@ pub fn split_outpoint(outpoint: &str) -> anyhow::Result<(Vec<u8>, i32)> {
     if txid.len() != 32 {
         return Err(invalid());
     }
-    let vout = vout.parse().map_err(|_| invalid())?;
-    Ok((txid, vout))
+    let vout = vout.parse::<u32>().map_err(|_| invalid())?;
+    Ok((txid, vout as i32))
 }
 
 #[cfg(test)]
@@ -127,6 +128,11 @@ mod tests {
             split_outpoint(&format!("{txid}:7")).unwrap(),
             (vec![0xab; 32], 7)
         );
+        assert_eq!(
+            split_outpoint(&format!("{}:4294967295", "00".repeat(32))).unwrap(),
+            (vec![0; 32], -1)
+        );
+        assert!(split_outpoint(&format!("{txid}:4294967296")).is_err());
         assert!(split_outpoint(&format!("{}:7", "ab".repeat(31))).is_err());
         assert!(split_outpoint(&format!("{txid}:x")).is_err());
         assert!(split_outpoint("nope").is_err());

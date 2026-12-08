@@ -34,6 +34,45 @@ fn outpoints_are_lowercased_with_a_canonical_vout() {
 }
 
 #[test]
+fn outpoint_columns_hold_each_distinct_outpoint_once_with_the_stored_vout() {
+    let lower = TXID.to_ascii_lowercase();
+    let a = format!("{lower}:1");
+    let null = format!("{lower}:4294967295");
+    let b = format!("{}:0", "0".repeat(64));
+    let requested = [a.clone(), null.clone(), a.clone(), b, null, a];
+    let (txids, vouts) = outpoint_columns(&requested);
+    assert_eq!(
+        txids,
+        [
+            hex::decode(&lower).unwrap(),
+            hex::decode(&lower).unwrap(),
+            vec![0; 32]
+        ]
+    );
+    assert_eq!(vouts, [1, -1, 0]);
+}
+
+#[test]
+fn rendered_content_types_keep_at_most_256_bytes_at_a_char_boundary() {
+    assert_eq!(rendered_content_type(None), None);
+    let short = "text/plain;charset=utf-8".to_string();
+    assert_eq!(rendered_content_type(Some(short.clone())), Some(short));
+    let exact = "a".repeat(MAX_RENDERED_CONTENT_TYPE);
+    assert_eq!(rendered_content_type(Some(exact.clone())), Some(exact));
+    let long = "b".repeat(10_000);
+    assert_eq!(
+        rendered_content_type(Some(long)),
+        Some("b".repeat(MAX_RENDERED_CONTENT_TYPE))
+    );
+    // 255 ASCII bytes, then a 3-byte character across byte 256
+    let split = format!("{}€tail", "c".repeat(255));
+    assert_eq!(rendered_content_type(Some(split)), Some("c".repeat(255)));
+    let multibyte = "é".repeat(200);
+    let cut = rendered_content_type(Some(multibyte)).unwrap();
+    assert_eq!(cut, "é".repeat(128));
+}
+
+#[test]
 fn inscription_ids_are_lowercased_with_a_canonical_index() {
     let lower = TXID.to_ascii_lowercase();
     assert_eq!(

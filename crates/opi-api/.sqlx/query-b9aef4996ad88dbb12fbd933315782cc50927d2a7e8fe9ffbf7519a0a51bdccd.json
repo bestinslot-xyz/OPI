@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select v.id, v.prev_id,\n                encode(v.txid, 'hex') || ':' || v.vout as \"new_outpoint!\",\n                v.\"offset\" as new_offset, v.pkscript as new_pkscript,\n                encode(p.txid, 'hex') || ':' || p.vout as \"old_outpoint?\",\n                p.\"offset\" as \"old_offset?\", p.pkscript as \"old_pkscript?\",\n                extract(epoch from h.block_time)::int8 as \"block_time?\"\n            from inscriptions_events v\n            left join inscriptions_events p on p.id = v.prev_id\n            left join inscriptions_block_hashes h on h.block_height = (v.id >> 32)::int4\n            where v.sequence_number = $1 and v.id < $2\n            order by v.sequence_number desc, v.id desc\n            limit $3;",
+  "query": "select v.id, v.prev_id,\n                encode(v.txid, 'hex') || ':' || (v.vout::int8 & 4294967295) as \"new_outpoint!\",\n                v.\"offset\" as new_offset, v.pkscript as new_pkscript,\n                encode(p.txid, 'hex') || ':' || (p.vout::int8 & 4294967295) as \"old_outpoint?\",\n                p.\"offset\" as \"old_offset?\", p.pkscript as \"old_pkscript?\",\n                extract(epoch from h.block_time)::int8 as \"block_time?\"\n            from inscriptions_events v\n            left join inscriptions_events p on p.id = v.prev_id\n            left join inscriptions_block_hashes h on h.block_height = (v.id >> 32)::int4\n            where v.sequence_number = $1 and v.id < $2\n            order by v.sequence_number desc, v.id desc\n            limit $3;",
   "describe": {
     "columns": [
       {
@@ -107,5 +107,5 @@
       null
     ]
   },
-  "hash": "7c1712b51748331454fec9b8518e1093388c77e0904f3862ec81028192b2f272"
+  "hash": "b9aef4996ad88dbb12fbd933315782cc50927d2a7e8fe9ffbf7519a0a51bdccd"
 }

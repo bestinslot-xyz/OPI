@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select e.sequence_number, e.inscription_id, e.\"number\", e.content_type, e.media_type,\n                e.charms, encode(e.txid, 'hex') || ':' || e.vout as \"outpoint!\", e.\"offset\",\n                e.pkscript, e.genesis_height, e.last_moved_height,\n                n.network_type as \"network!\"\n            from inscriptions_entries e\n            cross join (select network_type from inscriptions_network_type limit 1) n\n            where ($1::text is null or e.inscription_id = $1)\n              and ($2::int8 is null or e.\"number\" = $2);",
+  "query": "select e.sequence_number as \"sequence_number!\", e.inscription_id as \"inscription_id!\",\n                e.\"number\" as \"number!\", e.content_type as \"content_type?\",\n                e.media_type as \"media_type?\", e.charms as \"charms!\",\n                encode(e.txid, 'hex') || ':' || (e.vout::int8 & 4294967295) as \"outpoint!\",\n                e.\"offset\" as \"offset!\", e.pkscript as \"pkscript!\",\n                e.genesis_height as \"genesis_height!\", e.last_moved_height as \"last_moved_height!\",\n                n.network_type as \"network!\"\n            from unnest($1::bytea[], $2::int4[]) as w(txid, vout)\n            cross join lateral (\n                select * from inscriptions_entries x\n                where x.txid = w.txid and x.vout = w.vout\n                order by x.\"offset\", x.sequence_number\n                limit $3) e\n            cross join (select network_type from inscriptions_network_type limit 1) n\n            order by e.txid, e.vout, e.\"offset\", e.sequence_number;",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "sequence_number",
+        "name": "sequence_number!",
         "type_info": "Int8",
         "origin": {
           "Table": {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "inscription_id",
+        "name": "inscription_id!",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "number",
+        "name": "number!",
         "type_info": "Int8",
         "origin": {
           "Table": {
@@ -38,7 +38,7 @@
       },
       {
         "ordinal": 3,
-        "name": "content_type",
+        "name": "content_type?",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +49,7 @@
       },
       {
         "ordinal": 4,
-        "name": "media_type",
+        "name": "media_type?",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +60,7 @@
       },
       {
         "ordinal": 5,
-        "name": "charms",
+        "name": "charms!",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -77,7 +77,7 @@
       },
       {
         "ordinal": 7,
-        "name": "offset",
+        "name": "offset!",
         "type_info": "Int8",
         "origin": {
           "Table": {
@@ -88,7 +88,7 @@
       },
       {
         "ordinal": 8,
-        "name": "pkscript",
+        "name": "pkscript!",
         "type_info": "Bytea",
         "origin": {
           "Table": {
@@ -99,7 +99,7 @@
       },
       {
         "ordinal": 9,
-        "name": "genesis_height",
+        "name": "genesis_height!",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -110,7 +110,7 @@
       },
       {
         "ordinal": 10,
-        "name": "last_moved_height",
+        "name": "last_moved_height!",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -133,7 +133,8 @@
     ],
     "parameters": {
       "Left": [
-        "Text",
+        "ByteaArray",
+        "Int4Array",
         "Int8"
       ]
     },
@@ -152,5 +153,5 @@
       false
     ]
   },
-  "hash": "b915bfc39da1e89c5aea1ea38e7fe2d3f11cd46c9ecc66439419934a2aaf57ad"
+  "hash": "79c2941616dc80a5d53acfe4cb44b71566de53d547c7a9bf9ade2958bebadb6f"
 }

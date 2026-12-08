@@ -217,6 +217,40 @@ async fn three_blocks(module: &mut InscriptionsModule) {
 }
 
 #[tokio::test]
+async fn lost_inscriptions_sit_at_the_null_outpoint() {
+    with_database("lost", |name| async move {
+        let mut module = InscriptionsModule::new(config(&name), None).await.unwrap();
+        let lost = |offset| format!("{}:4294967295:{offset}", txid("00"));
+        let mut created = create("aa", 0, 0, b"text/plain", lost(7));
+        created.pkscript = Vec::new();
+        module
+            .apply(&view(
+                1,
+                vec![
+                    created,
+                    create("bb", 1, 1, b"text/plain", satpoint("bb", 0, 0)),
+                ],
+            ))
+            .await
+            .unwrap();
+        module
+            .apply(&view(2, vec![transfer("bb", 1, lost(9), Vec::new())]))
+            .await
+            .unwrap();
+        let mut conn = connect(&name).await;
+        let rows: Vec<(String, i32, i64)> = sqlx::query_as(
+            "SELECT inscription_id, vout, \"offset\" FROM inscriptions_entries \
+             ORDER BY sequence_number",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![(id("aa"), -1, 7), (id("bb"), -1, 9)]);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn moves_set_the_current_location_and_owner() {
     with_database("apply", |name| async move {
         let mut module = InscriptionsModule::new(config(&name), None).await.unwrap();

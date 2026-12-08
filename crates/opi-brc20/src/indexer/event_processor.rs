@@ -288,9 +288,13 @@ impl EventProcessor {
                 block_height,
             )?;
 
-            let Some(target_pkscript) = event.spent_pk_script.as_ref() else {
-                tracing::debug!("Target pk script not found");
-                return Err("Target pk script not found")?;
+            // A withdraw sent as fee credits its source.
+            let (target_pkscript, target_wallet) = match event.spent_pk_script.as_ref() {
+                Some(spent_pk_script) => (
+                    spent_pk_script,
+                    event.spent_wallet.as_deref().unwrap_or(NO_WALLET),
+                ),
+                None => (&event.source_pk_script, event.source_wallet.as_str()),
             };
 
             let mut target_balance = get_brc20_database()
@@ -305,10 +309,7 @@ impl EventProcessor {
             get_brc20_database().lock().await.update_balance(
                 &event.ticker,
                 target_pkscript,
-                event
-                    .spent_wallet
-                    .as_ref()
-                    .unwrap_or(&NO_WALLET.to_string()),
+                target_wallet,
                 &Brc20Balance {
                     overall_balance: target_balance.overall_balance,
                     available_balance: target_balance.available_balance,

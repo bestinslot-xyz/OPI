@@ -9,12 +9,21 @@
 //! No `X-Powered-By` or `ETag` header is sent.
 
 use {
-    crate::js::{JsValue, json_stringify},
+    crate::js::{JsObject, JsValue, json_stringify},
     axum::{
+        body::{Body, Bytes},
         http::{HeaderValue, StatusCode, header},
         response::{IntoResponse, Response},
     },
-    std::fmt::Write,
+    hyper::body::{Body as HttpBody, Frame, SizeHint},
+    std::{
+        collections::HashMap,
+        convert::Infallible,
+        fmt::Write,
+        hash::Hash,
+        pin::Pin,
+        task::{Context, Poll},
+    },
 };
 
 #[cfg(test)]
@@ -76,6 +85,119 @@ impl IntoResponse for Reply {
             HeaderValue::from_static(self.content_type),
         );
         response
+    }
+}
+
+/// The distinct `keys`, in the order each first appears.
+pub fn distinct_keys<K: Eq + Hash + Clone>(keys: &[K]) -> Vec<K> {
+    let mut seen = std::collections::HashSet::new();
+    keys.iter()
+        .filter(|key| seen.insert(*key))
+        .cloned()
+        .collect()
+}
+
+/// A batch route's answer
+/// `{"error":null,"result":{"<list>":[...],<rest>}}`, sent with `200` as
+/// [`Reply::send_json`] would send the same object. The list holds an entry
+/// per requested key, in the request's order; each distinct key's entry is
+/// serialized once, and its repeats send that same text as shared chunks of
+/// the body, so a repeated key costs one entry's memory.
+pub struct BatchAnswer {
+    chunks: Vec<Bytes>,
+    len: u64,
+}
+
+impl BatchAnswer {
+    /// The answer for `keys`: `render` builds the entry of each distinct key
+    /// once, in the order the keys first appear; `rest` holds the result's
+    /// properties after the list.
+    pub fn new<K: Eq + Hash>(
+        list: &str,
+        keys: &[K],
+        mut render: impl FnMut(&K) -> JsValue,
+        rest: JsObject,
+    ) -> BatchAnswer {
+        let mut answer = BatchAnswer {
+            chunks: Vec::new(),
+            len: 0,
+        };
+        let mut text = String::from(r#"{"error":null,"result":{"#);
+        text.push_str(&json_stringify(&list.into()).unwrap_or_default());
+        text.push_str(":[");
+        let mut entries: HashMap<&K, Bytes> = HashMap::new();
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 {
+                text.push(',');
+            }
+            let entry = entries
+                .entry(key)
+                .or_insert_with(|| Bytes::from(json_stringify(&render(key)).unwrap_or_default()))
+                .clone();
+            answer.push(Bytes::from(std::mem::take(&mut text)));
+            answer.push(entry);
+        }
+        text.push(']');
+        for (name, value) in rest.iter().filter(|(_, value)| !value.is_undefined()) {
+            text.push(',');
+            text.push_str(&json_stringify(&name.into()).unwrap_or_default());
+            text.push(':');
+            text.push_str(&json_stringify(value).unwrap_or_default());
+        }
+        text.push_str("}}");
+        answer.push(Bytes::from(text));
+        answer
+    }
+
+    fn push(&mut self, chunk: Bytes) {
+        if !chunk.is_empty() {
+            self.len += chunk.len() as u64;
+            self.chunks.push(chunk);
+        }
+    }
+}
+
+impl IntoResponse for BatchAnswer {
+    fn into_response(self) -> Response {
+        let mut response = Body::new(Chunks {
+            chunks: self.chunks.into_iter(),
+            remaining: self.len,
+        })
+        .into_response();
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(JSON));
+        response
+    }
+}
+
+/// A body sent as a list of chunks, whose total length it reports up front.
+struct Chunks {
+    chunks: std::vec::IntoIter<Bytes>,
+    remaining: u64,
+}
+
+impl HttpBody for Chunks {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let chunk = self.chunks.next();
+        if let Some(chunk) = &chunk {
+            self.remaining -= chunk.len() as u64;
+        }
+        Poll::Ready(chunk.map(|chunk| Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
     }
 }
 

@@ -22,12 +22,13 @@ use {
         js::JsValue,
         js_object,
         openapi::{Answer, ErrorBody},
-        reply::{ApiError, Reply},
+        reply::{ApiError, BatchAnswer, distinct_keys},
         routes::inscriptions::{InscriptionIdsBody, batch_inscription_ids, snapshot},
     },
     axum::{
         body::Bytes,
         extract::{State, rejection::BytesRejection},
+        response::{IntoResponse, Response},
     },
     std::collections::HashMap,
     utoipa::ToSchema,
@@ -74,11 +75,12 @@ struct Brc20EventsByInscriptions {
 pub(super) async fn events_by_inscriptions(
     State(db): State<Db>,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Reply, ApiError> {
+) -> Result<Response, ApiError> {
     let ids = match batch_inscription_ids(body) {
         Ok(ids) => ids,
-        Err(reply) => return Ok(reply),
+        Err(reply) => return Ok(reply.into_response()),
     };
+    let distinct = distinct_keys(&ids);
     let mut tx = snapshot(&db).await?;
     let height: Option<i32> =
         sqlx::query_scalar!(r#"select max(block_height) as "h?" from brc20_block_hashes;"#)
@@ -98,7 +100,7 @@ pub(super) async fn events_by_inscriptions(
                   from brc20_light_events
                   where inscription_id = any($1::text[])) u
             order by u.id asc;"#,
-        &ids,
+        &distinct,
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -113,22 +115,17 @@ pub(super) async fn events_by_inscriptions(
         )?;
         by_id.entry(row.inscription_id).or_default().push(entry);
     }
-    let inscriptions: Vec<JsValue> = ids
-        .into_iter()
-        .map(|id| {
-            let events = by_id.get(&id).cloned().unwrap_or_default();
+    Ok(BatchAnswer::new(
+        "inscriptions",
+        &ids,
+        |id| {
             js_object! {
-                "inscription_id" => id,
-                "events" => events,
+                "inscription_id" => id.as_str(),
+                "events" => by_id.remove(id).unwrap_or_default(),
             }
             .into()
-        })
-        .collect();
-    Ok(Reply::send_json(js_object! {
-        "error" => JsValue::Null,
-        "result" => js_object! {
-            "inscriptions" => inscriptions,
-            "block_height" => height,
         },
-    }))
+        js_object! { "block_height" => height },
+    )
+    .into_response())
 }

@@ -28,10 +28,21 @@ pub fn acts_on_transfer(inscription_info: &InscriptionInfo) -> bool {
     op.is_some_and(|op| ops.contains(&op.as_str()))
 }
 
+/// The text of a JSON NUL escape. Content holding it anywhere is not BRC-20,
+/// as the reference indexer stored it as text rather than JSON.
+const NUL_ESCAPE: &[u8] = b"\\u0000";
+
 /// The protocol and operation of a valid BRC-20 inscription; `None` when it
 /// is not one.
 fn operation(inscription_info: &InscriptionInfo) -> Option<(String, Option<String>)> {
     if inscription_info.cursed_for_brc20 || !inscription_info.is_json {
+        return None;
+    }
+    if inscription_info
+        .content
+        .windows(NUL_ESCAPE.len())
+        .any(|window| window == NUL_ESCAPE)
+    {
         return None;
     }
     let content_type = std::str::from_utf8(&inscription_info.content_type).ok()?;
@@ -107,6 +118,21 @@ mod tests {
                 false,
             ),
             (r#"{"p":"sns","op":"reg"}"#, false, false),
+            (
+                r#"{"p":"brc-20","op":"mint","tick":"ordi","amt":"1","x":"\u0000"}"#,
+                false,
+                false,
+            ),
+            (
+                r#"{"p":"brc20-prog","op":"deploy","d":"\u0000"}"#,
+                false,
+                false,
+            ),
+            (
+                r#"{"p":"brc20-prog","op":"call","d":"\\u0000"}"#,
+                false,
+                false,
+            ),
             ("not json", false, false),
         ] {
             assert_eq!(is_valid_brc20(&info(content)), valid, "{content}");
