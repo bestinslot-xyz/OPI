@@ -105,6 +105,9 @@ pub struct DbConfig {
     pub ssl: bool,
     pub max: f64,
     pub connection_timeout_ms: u64,
+    /// DB_STATEMENT_TIMEOUT_MS: the server-side `statement_timeout` every
+    /// connection starts with; 0 sets none.
+    pub statement_timeout_ms: f64,
 }
 
 impl DbConfig {
@@ -135,6 +138,18 @@ impl DbConfig {
         }
         Ok(self.max.min(f64::from(u32::MAX)) as u32)
     }
+
+    /// The `statement_timeout` in milliseconds, from 0 (none) to Postgres's
+    /// largest, 2147483647.
+    pub fn statement_timeout_ms(&self) -> Result<u32> {
+        let ms = self.statement_timeout_ms;
+        if ms.is_nan() || !(0.0..=f64::from(i32::MAX)).contains(&ms) {
+            bail!(
+                "DB_STATEMENT_TIMEOUT_MS must be a number of milliseconds from 0 to 2147483647, got {ms}"
+            );
+        }
+        Ok(ms as u32)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +159,9 @@ pub struct ApiSettings {
     pub trusted_proxies: f64,
     /// API_SNAPSHOT_TIMEOUT_MS: how long a holders snapshot may stream.
     pub snapshot_timeout_ms: f64,
+    /// API_REQUEST_TIMEOUT_MS: how long a request may take to produce its
+    /// answer; 0 sets no limit.
+    pub request_timeout_ms: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -309,16 +327,29 @@ impl Config {
         Ok(Duration::from_millis(ms.min(u64::MAX as f64) as u64))
     }
 
+    /// How long a request may take to produce its answer; `None` for no
+    /// limit (0).
+    pub fn request_timeout(&self) -> Result<Option<Duration>> {
+        let ms = self.api.request_timeout_ms;
+        if ms.is_nan() || ms < 0.0 {
+            bail!("API_REQUEST_TIMEOUT_MS must be a number of milliseconds, 0 for none, got {ms}");
+        }
+        Ok((ms >= 1.0).then(|| Duration::from_millis(ms.min(u64::MAX as f64) as u64)))
+    }
+
     /// Checks the settings that cannot run as they are, before the server
-    /// starts: the listen port, each database's port and pool size, a NaN
-    /// rate limit window, the snapshot timeout and the push feed's settings.
+    /// starts: the listen port, each database's port, pool size and statement
+    /// timeout, a NaN rate limit window, the snapshot and request timeouts
+    /// and the push feed's settings.
     pub fn validate(&self) -> Result<()> {
         self.listen_port()?;
         self.snapshot_timeout()?;
+        self.request_timeout()?;
         self.stream.settings()?;
         for (_, db) in &self.dbs {
             db.pg_port()?;
             db.max_connections()?;
+            db.statement_timeout_ms()?;
         }
         if self.rate_limit.enabled && self.rate_limit.window_ms.is_nan() {
             bail!("RATE_LIMIT_WINDOW_MS must be a number of milliseconds");
@@ -362,6 +393,7 @@ pub fn load_config(get: impl Fn(&str) -> Option<String>) -> Result<Config> {
     };
     let modules = parse_modules(get("OPI_MODULES").as_deref())?;
     let max = parse_int_str(&or("DB_MAX_CONNECTIONS", "10"));
+    let statement_timeout_ms = parse_int_str(&or("DB_STATEMENT_TIMEOUT_MS", "30000"));
     let mut dbs = Vec::new();
     for &module in &modules {
         let prefix = module.db_prefix();
@@ -385,6 +417,7 @@ pub fn load_config(get: impl Fn(&str) -> Option<String>) -> Result<Config> {
                 ssl: get(&var("SSL")).as_deref() == Some("true"),
                 max,
                 connection_timeout_ms: 5000,
+                statement_timeout_ms,
             },
         ));
     }
@@ -397,6 +430,7 @@ pub fn load_config(get: impl Fn(&str) -> Option<String>) -> Result<Config> {
             port: parse_int_str(&or("API_PORT", "8000")),
             trusted_proxies: parse_int_str(&or("API_TRUSTED_PROXY_CNT", "0")),
             snapshot_timeout_ms: parse_int_str(&or("API_SNAPSHOT_TIMEOUT_MS", "600000")),
+            request_timeout_ms: parse_int_str(&or("API_REQUEST_TIMEOUT_MS", "60000")),
         },
         rate_limit: RateLimitSettings {
             enabled: or("RATE_LIMIT_ENABLE", "false") == "true",

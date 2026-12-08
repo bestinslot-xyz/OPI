@@ -252,7 +252,8 @@ struct WalletUtxo {
     #[schema(nullable)]
     height: i32,
     coinbase: bool,
-    /// By offset, then sequence number; empty for a mempool output.
+    /// By offset, then sequence number, the first 1000; empty for a mempool
+    /// output.
     inscriptions: Vec<UtxoInscription>,
     /// In the order the output holds them; empty for a mempool output.
     runes: Vec<OutputRune>,

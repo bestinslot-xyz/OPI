@@ -925,6 +925,61 @@ async fn outpoints_answer_each_requested_output_in_order() {
     .await;
 }
 
+/// An output holding more than 1000 inscriptions lists its first 1000 by
+/// offset, then sequence number, on every route that lists an output's
+/// inscriptions, each repeat of it in a batch included; content types are
+/// cut to 256 bytes.
+#[tokio::test]
+async fn a_stacked_output_lists_its_first_1000_inscriptions() {
+    let modules = [INSCRIPTIONS, Module::Runes];
+    with_fixture("stacked", &modules, |app, pool| async move {
+        // offsets descend as sequence numbers ascend, so the first 1000 by
+        // offset are sequence numbers 101001 down to 100002
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO inscriptions_entries (sequence_number, inscription_id, \"number\",
+                 content_type, media_type, charms, txid, vout, \"offset\", pkscript,
+                 genesis_height, last_moved_height, last_event_id)
+             SELECT 100000 + n, '{txid}i' || n, 100000 + n, repeat('x', 300), 'text/plain', 0,
+                 decode('{txid}', 'hex'), 0, 1001 - n, decode('0014bb', 'hex'), 5, 5, 0
+             FROM generate_series(0, 1001) n;",
+            txid = tx(900),
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stacked = outpoint(900, 0);
+        let expected: Vec<i64> = (2..=1001).rev().map(|n| 100_000 + n).collect();
+        let sequence_numbers = |list: &Value| -> Vec<i64> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["sequence_number"].as_i64().unwrap())
+                .collect()
+        };
+        let answer = result(
+            &app,
+            &format!("/v1/inscriptions/outpoint?outpoint={stacked}"),
+        )
+        .await;
+        assert_eq!(sequence_numbers(&answer["inscriptions"]), expected);
+        assert_eq!(answer["inscriptions"][0]["content_type"], "x".repeat(256));
+        let requested = [stacked.clone(), outpoint(100, 0), stacked.clone()];
+        let answer = post_result(&app, "/v1/inscriptions/outpoints", &batch(&requested)).await;
+        let entries = answer["outpoints"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(sequence_numbers(&entries[0]["inscriptions"]), expected);
+        assert_eq!(sequence_numbers(&entries[1]["inscriptions"]), [1, 2]);
+        assert_eq!(entries[2], entries[0]);
+        let answer = post_result(&app, "/v1/outputs", &batch(&requested)).await;
+        let outputs = answer["outputs"].as_array().unwrap();
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(sequence_numbers(&outputs[0]["inscriptions"]), expected);
+        assert_eq!(outputs[1]["runes"].as_array().unwrap().len(), 0);
+        assert_eq!(outputs[2], outputs[0]);
+    })
+    .await;
+}
+
 /// `/v1/outputs` marks every inscribed and runic output, and nothing else,
 /// at the lower of the two modules' heights.
 #[tokio::test]

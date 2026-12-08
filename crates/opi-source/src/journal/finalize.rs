@@ -524,13 +524,26 @@ fn decide_fees(chain: &mut dyn ChainData, block: &Block, movements: &mut [Moveme
     for (movement, fee) in movements.iter_mut().zip(fees_from_order(&order)?) {
         movement.fee = fee;
     }
+    // A tracked event is numbered after a slot when its transaction comes
+    // later, or when it is a fee event of the slot's transaction emitted
+    // after the slot.
+    let last_tracked_tx = movements
+        .iter()
+        .filter(|m| m.tracked)
+        .map(|m| m.tx_index)
+        .max();
+    let mut last_tracked_fee = HashMap::<usize, usize>::new();
+    for (i, m) in movements.iter().enumerate() {
+        if m.tracked && m.fee == Some(true) {
+            last_tracked_fee.insert(m.tx_index, i);
+        }
+    }
     let numbered_after = |slot: usize| {
-        let (tx_index, event_index) = (movements[slot].tx_index, slot);
-        movements.iter().enumerate().any(|(i, m)| {
-            m.tracked
-                && (m.tx_index > tx_index
-                    || (m.tx_index == tx_index && m.fee == Some(true) && i > event_index))
-        })
+        let tx_index = movements[slot].tx_index;
+        last_tracked_tx.is_some_and(|last| last > tx_index)
+            || last_tracked_fee
+                .get(&tx_index)
+                .is_some_and(|&last| last > slot)
     };
     let undecided = (0..movements.len())
         .filter(|&i| movements[i].fee.is_none() && numbered_after(i))
@@ -547,24 +560,45 @@ fn decide_fees(chain: &mut dyn ChainData, block: &Block, movements: &mut [Moveme
         values.len(),
         block.txdata.len()
     );
+    // (input starts, total output) of each transaction, computed once.
+    let mut sums = HashMap::<usize, (Vec<u64>, u64)>::new();
     for slot in undecided {
         let movement = &mut movements[slot];
-        let tx = &block.txdata[movement.tx_index];
-        let values = &values[movement.tx_index];
-        ensure!(
-            values.len() == tx.input.len(),
-            "input values of {} cover {} inputs, expected {}",
-            tx.compute_txid(),
-            values.len(),
-            tx.input.len()
-        );
+        let tx_index = movement.tx_index;
+        let (starts, total_output) = match sums.entry(tx_index) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let tx = &block.txdata[tx_index];
+                let values = &values[tx_index];
+                ensure!(
+                    values.len() == tx.input.len(),
+                    "input values of {} cover {} inputs, expected {}",
+                    tx.compute_txid(),
+                    values.len(),
+                    tx.input.len()
+                );
+                let total_output = tx.output.iter().map(|o| o.value.to_sat()).sum();
+                entry.insert((input_starts(values), total_output))
+            }
+        };
         let (input, pointer) = movement
             .envelope
             .context("undecided movement is not a creation")?;
-        let total_output = tx.output.iter().map(|o| o.value.to_sat()).sum();
-        movement.fee = Some(lands_in_fee(input, pointer, values, total_output)?);
+        movement.fee = Some(lands_in_fee(input, pointer, starts, *total_output)?);
     }
     Ok(())
+}
+
+/// The value of a transaction's inputs before each input.
+fn input_starts(input_values: &[u64]) -> Vec<u64> {
+    input_values
+        .iter()
+        .scan(0u64, |sum, value| {
+            let start = *sum;
+            *sum += value;
+            Some(start)
+        })
+        .collect()
 }
 
 /// A block's inscription events fit no order ord emits them in, so the
@@ -633,19 +667,20 @@ fn fees_from_order(events: &[(usize, Option<bool>)]) -> Result<Vec<Option<bool>>
 /// Whether ord sends a new inscription to fees: its offset, the value of the
 /// inputs before its envelope's input or its pointer when that is below the
 /// total output, is at or beyond the transaction's total output.
+/// `input_starts` holds the value before each input, from [`input_starts`].
 fn lands_in_fee(
     input: u32,
     pointer: Option<u64>,
-    input_values: &[u64],
+    input_starts: &[u64],
     total_output: u64,
 ) -> Result<bool> {
     let input = usize::try_from(input)?;
     ensure!(
-        input < input_values.len(),
+        input < input_starts.len(),
         "envelope input {input} beyond {} inputs",
-        input_values.len()
+        input_starts.len()
     );
-    let start = input_values[..input].iter().sum::<u64>();
+    let start = input_starts[input];
     let offset = pointer
         .filter(|&pointer| pointer < total_output)
         .unwrap_or(start);
@@ -791,22 +826,28 @@ mod tests {
 
     #[test]
     fn offset_at_or_beyond_outputs_lands_in_fee() {
-        assert!(lands_in_fee(0, None, &[1000], 0).unwrap());
-        assert!(!lands_in_fee(0, None, &[1000], 1).unwrap());
-        assert!(lands_in_fee(1, None, &[600, 0], 600).unwrap());
-        assert!(!lands_in_fee(1, None, &[600, 0], 601).unwrap());
+        assert!(lands_in_fee(0, None, &input_starts(&[1000]), 0).unwrap());
+        assert!(!lands_in_fee(0, None, &input_starts(&[1000]), 1).unwrap());
+        assert!(lands_in_fee(1, None, &input_starts(&[600, 0]), 600).unwrap());
+        assert!(!lands_in_fee(1, None, &input_starts(&[600, 0]), 601).unwrap());
     }
 
     #[test]
     fn pointer_below_outputs_sets_offset() {
-        assert!(!lands_in_fee(1, Some(10), &[600, 0], 600).unwrap());
-        assert!(lands_in_fee(1, Some(600), &[600, 0], 600).unwrap());
-        assert!(lands_in_fee(0, Some(5), &[600], 0).unwrap());
+        assert!(!lands_in_fee(1, Some(10), &input_starts(&[600, 0]), 600).unwrap());
+        assert!(lands_in_fee(1, Some(600), &input_starts(&[600, 0]), 600).unwrap());
+        assert!(lands_in_fee(0, Some(5), &input_starts(&[600]), 0).unwrap());
     }
 
     #[test]
     fn envelope_input_out_of_range_fails() {
-        assert!(lands_in_fee(2, None, &[600, 0], 600).is_err());
+        assert!(lands_in_fee(2, None, &input_starts(&[600, 0]), 600).is_err());
+    }
+
+    #[test]
+    fn input_starts_sum_the_values_before_each_input() {
+        assert_eq!(input_starts(&[]), Vec::<u64>::new());
+        assert_eq!(input_starts(&[5, 7, 11]), vec![0, 5, 12]);
     }
 
     #[test]

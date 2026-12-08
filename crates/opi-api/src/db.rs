@@ -19,6 +19,11 @@
 //! options loses this; [`Db::plan_cache_mode`] reads the effective value so
 //! the server can warn about it.
 //!
+//! Every connection also starts with `statement_timeout` set to
+//! DB_STATEMENT_TIMEOUT_MS (default 30 s), so Postgres cancels a statement
+//! that runs longer. A route that runs longer statements raises it for its
+//! own transaction with `SET LOCAL` (see [`set_local_statement_timeout`]).
+//!
 //! sqlx sets the session `TimeZone` to UTC when it connects, where node-pg
 //! keeps the server's default. A timestamptz still reaches the client as
 //! the same instant: binary values carry no zone, and a timestamptz cast to
@@ -31,7 +36,7 @@ use {
     crate::{config::DbConfig, config::Module, js::JsValue, params::IntRules, pg_json::ToJs},
     anyhow::{Result, anyhow},
     sqlx::{
-        PgPool,
+        PgConnection, PgPool,
         postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
     },
     std::{sync::Arc, time::Duration},
@@ -45,6 +50,20 @@ type FakeHeights = dyn Fn(Module) -> Result<JsValue> + Send + Sync;
 
 /// The `plan_cache_mode` every connection starts with.
 pub const PLAN_CACHE_MODE: &str = "force_custom_plan";
+
+/// Sets `statement_timeout` to `timeout` (at most Postgres's largest,
+/// 2147483647 ms) until the transaction `conn` is in ends.
+pub async fn set_local_statement_timeout(
+    conn: &mut PgConnection,
+    timeout: Duration,
+) -> Result<(), sqlx::Error> {
+    let ms = timeout.as_millis().clamp(1, i32::MAX as u128).to_string();
+    sqlx::query("select set_config('statement_timeout', $1, true)")
+        .bind(ms)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
 
 /// A module's database: a Postgres pool, or a test double that answers
 /// only [`Db::latest_block_height`].
@@ -81,7 +100,13 @@ impl Db {
             // node-pg leaves extra_float_digits at the server's setting,
             // which shapes the float text of a `::text` cast
             .extra_float_digits(None)
-            .options([("plan_cache_mode", PLAN_CACHE_MODE)]);
+            .options([
+                ("plan_cache_mode", PLAN_CACHE_MODE),
+                (
+                    "statement_timeout",
+                    config.statement_timeout_ms()?.to_string().as_str(),
+                ),
+            ]);
         if let Some(port) = config.pg_port()? {
             options = options.port(port);
         }

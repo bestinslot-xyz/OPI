@@ -63,11 +63,12 @@ use {
         openapi::{Answer, DbHeight, ErrorBody, HashBlockHeight, LimitParam, QueryEcho},
         params,
         pg_json::ToJs,
-        reply::{ApiError, Reply},
+        reply::{ApiError, BatchAnswer, Reply, distinct_keys},
     },
     axum::{
         body::Bytes,
         extract::{State, rejection::BytesRejection},
+        response::{IntoResponse, Response},
     },
     futures::future::BoxFuture,
     opi_sns::unicode::to_lowercase,
@@ -613,11 +614,12 @@ struct SnsNamesByInscriptions {
 async fn by_inscriptions(
     State(db): State<Db>,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Reply, ApiError> {
+) -> Result<Response, ApiError> {
     let ids = match batch_inscription_ids(body) {
         Ok(ids) => ids,
-        Err(reply) => return Ok(reply),
+        Err(reply) => return Ok(reply.into_response()),
     };
+    let distinct = distinct_keys(&ids);
     let mut tx = snapshot(&db).await?;
     let height: Option<i32> =
         sqlx::query_scalar!(r#"select max(block_height) as "h?" from sns_block_hashes;"#)
@@ -630,12 +632,12 @@ async fn by_inscriptions(
             from sns_names
             where inscription_id = any($1::text[])
             order by inscription_id, id;"#,
-        &ids,
+        &distinct,
     )
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    let by_id: HashMap<String, JsObject> = rows
+    let mut by_id: HashMap<String, JsObject> = rows
         .into_iter()
         .map(|row| {
             let name = SnsRow {
@@ -648,24 +650,19 @@ async fn by_inscriptions(
             (name.inscription_id.clone(), name.into_object())
         })
         .collect();
-    let names: Vec<JsValue> = ids
-        .into_iter()
-        .map(|id| {
-            let name = by_id.get(&id).cloned().map_or(JsValue::Null, JsValue::from);
+    Ok(BatchAnswer::new(
+        "names",
+        &ids,
+        |id| {
             js_object! {
-                "inscription_id" => id,
-                "name" => name,
+                "inscription_id" => id.as_str(),
+                "name" => by_id.remove(id).map_or(JsValue::Null, JsValue::from),
             }
             .into()
-        })
-        .collect();
-    Ok(Reply::send_json(js_object! {
-        "error" => JsValue::Null,
-        "result" => js_object! {
-            "names" => names,
-            "block_height" => height,
         },
-    }))
+        js_object! { "block_height" => height },
+    )
+    .into_response())
 }
 
 /// The lowercase forms a stored name can take for the first characters

@@ -77,6 +77,7 @@ pub fn router_until(
                 snapshot_timeout: config
                     .snapshot_timeout()
                     .unwrap_or(defaults.snapshot_timeout),
+                request_timeout: config.request_timeout().unwrap_or(defaults.request_timeout),
                 stream: config.stream.settings().unwrap_or(defaults.stream),
                 stream_stop,
                 mempool,

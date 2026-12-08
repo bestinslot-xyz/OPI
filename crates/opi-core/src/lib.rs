@@ -9,6 +9,44 @@ use std::collections::BTreeMap;
 /// confirmations by it.
 pub const MAX_ROLLBACK_DEPTH: u32 = 1000;
 
+/// Most parameter bytes a module sends in one batched statement. A block's
+/// rows go out in as many statements as this takes, inside the block's
+/// transaction, which keeps each well under Postgres' 1 GB message limit.
+pub const BATCH_BYTES: usize = 64 << 20;
+
+/// Bytes a row carries besides its variable-length columns, for
+/// [`byte_chunks`].
+pub const ROW_BYTES: usize = 128;
+
+/// Splits `items` into consecutive runs whose `size` sums stay within
+/// `budget`. An item larger than `budget` makes a run of its own, and an
+/// empty `items` makes no run.
+pub fn byte_chunks<'a, T>(
+    items: &'a [T],
+    budget: usize,
+    size: impl Fn(&T) -> usize + 'a,
+) -> impl Iterator<Item = &'a [T]> + 'a {
+    let mut rest = items;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut total = 0usize;
+        let mut len = 0;
+        for item in rest {
+            let item_size = size(item);
+            if len > 0 && total.saturating_add(item_size) > budget {
+                break;
+            }
+            total = total.saturating_add(item_size);
+            len += 1;
+        }
+        let (chunk, tail) = rest.split_at(len);
+        rest = tail;
+        Some(chunk)
+    })
+}
+
 /// How much of its history a module keeps, from `<MODULE>_HISTORY`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum History {
@@ -274,6 +312,16 @@ pub trait BlockSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_chunks_keep_order_and_the_budget() {
+        let sizes = [3, 4, 2, 10, 1, 1];
+        let chunks: Vec<&[usize]> = byte_chunks(&sizes, 7, |&s| s).collect();
+        assert_eq!(chunks, vec![&[3, 4][..], &[2][..], &[10][..], &[1, 1][..]]);
+        assert_eq!(byte_chunks(&[] as &[usize], 7, |&s| s).count(), 0);
+        let all: Vec<&[usize]> = byte_chunks(&sizes, usize::MAX, |&s| s).collect();
+        assert_eq!(all, vec![&sizes[..]]);
+    }
 
     struct StubSource;
 

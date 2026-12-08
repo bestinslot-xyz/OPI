@@ -30,7 +30,7 @@
 use {
     super::{
         EntryRow, IndexedHeight, Inscription, InscriptionParams, InscriptionRef, NOT_FOUND,
-        indexed_height, network_in, snapshot,
+        indexed_height, network_in, rendered_content_type, snapshot,
     },
     crate::{
         db::Db,
@@ -197,7 +197,7 @@ pub(super) async fn inscription_history(
     let entry = sqlx::query_as!(
         EntryRow,
         r#"select e.sequence_number, e.inscription_id, e."number", e.content_type, e.media_type,
-                e.charms, encode(e.txid, 'hex') || ':' || e.vout as "outpoint!", e."offset",
+                e.charms, encode(e.txid, 'hex') || ':' || (e.vout::int8 & 4294967295) as "outpoint!", e."offset",
                 e.pkscript, e.genesis_height, e.last_moved_height,
                 n.network_type as "network!"
             from inscriptions_entries e
@@ -217,9 +217,9 @@ pub(super) async fn inscription_history(
     // cursor; each transfer's old location is its prev_id event's
     let rows = sqlx::query!(
         r#"select v.id, v.prev_id,
-                encode(v.txid, 'hex') || ':' || v.vout as "new_outpoint!",
+                encode(v.txid, 'hex') || ':' || (v.vout::int8 & 4294967295) as "new_outpoint!",
                 v."offset" as new_offset, v.pkscript as new_pkscript,
-                encode(p.txid, 'hex') || ':' || p.vout as "old_outpoint?",
+                encode(p.txid, 'hex') || ':' || (p.vout::int8 & 4294967295) as "old_outpoint?",
                 p."offset" as "old_offset?", p.pkscript as "old_pkscript?",
                 extract(epoch from h.block_time)::int8 as "block_time?"
             from inscriptions_events v
@@ -373,13 +373,13 @@ pub(super) async fn wallet_history(
         Some(script) => {
             sqlx::query!(
                 r#"select r.id, r.prev_id,
-                        encode(r.txid, 'hex') || ':' || r.vout as "r_outpoint!",
+                        encode(r.txid, 'hex') || ':' || (r.vout::int8 & 4294967295) as "r_outpoint!",
                         r."offset" as r_offset, r.pkscript as r_pkscript,
-                        encode(rp.txid, 'hex') || ':' || rp.vout as "rp_outpoint?",
+                        encode(rp.txid, 'hex') || ':' || (rp.vout::int8 & 4294967295) as "rp_outpoint?",
                         rp."offset" as "rp_offset?", rp.pkscript as "rp_pkscript?",
                         extract(epoch from rh.block_time)::int8 as "r_time?",
                         s.id as "s_id?",
-                        encode(s.txid, 'hex') || ':' || s.vout as "s_outpoint?",
+                        encode(s.txid, 'hex') || ':' || (s.vout::int8 & 4294967295) as "s_outpoint?",
                         s."offset" as "s_offset?", s.pkscript as "s_pkscript?",
                         extract(epoch from sh.block_time)::int8 as "s_time?",
                         e.sequence_number, e.inscription_id, e."number",
@@ -454,8 +454,8 @@ pub(super) async fn wallet_history(
                     "inscription_id" => row.inscription_id,
                     "number" => row.number as f64,
                     "sequence_number" => row.sequence_number as f64,
-                    "content_type" => row.content_type,
-                    "media_type" => row.media_type,
+                    "content_type" => rendered_content_type(row.content_type),
+                    "media_type" => rendered_content_type(row.media_type),
                     "cursed" => row.number < 0,
                 },
                 "received" => received,

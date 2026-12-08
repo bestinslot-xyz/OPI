@@ -41,7 +41,7 @@ use {
         ticker,
     },
     crate::{
-        db::Db,
+        db::{Db, set_local_statement_timeout},
         extract::JsQuery,
         js::{JsObject, JsValue, json_stringify},
         openapi::{Answer, ErrorBody, with_default},
@@ -155,7 +155,9 @@ struct ReadSnapshot {
 }
 
 impl ReadSnapshot {
-    async fn begin(pool: &PgPool) -> Result<ReadSnapshot, sqlx::Error> {
+    /// Opens the transaction, whose `statement_timeout` is `timeout`, the
+    /// snapshot's own time limit, in place of the connection's.
+    async fn begin(pool: &PgPool, timeout: Duration) -> Result<ReadSnapshot, sqlx::Error> {
         let mut snapshot = ReadSnapshot {
             conn: pool.acquire().await?,
             open: true,
@@ -163,6 +165,7 @@ impl ReadSnapshot {
         sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *snapshot.conn)
             .await?;
+        set_local_statement_timeout(&mut snapshot.conn, timeout).await?;
         Ok(snapshot)
     }
 
@@ -319,7 +322,7 @@ async fn answer(snapshots: Snapshots, query: JsObject) -> Result<Response, ApiEr
     let pool = snapshots.db.pool()?;
     // A future dropped at the deadline drops its ReadSnapshot, which closes
     // the connection.
-    let Ok(read) = timeout_at(deadline, ReadSnapshot::begin(pool)).await else {
+    let Ok(read) = timeout_at(deadline, ReadSnapshot::begin(pool, snapshots.timeout)).await else {
         return timed_out();
     };
     let mut read = read?;

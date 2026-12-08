@@ -12,7 +12,7 @@
 
 use {
     super::{
-        IndexedHeight, Inscription, OutpointsBody, batch_outpoints, entries_on, group_by_outpoint,
+        IndexedHeight, Inscription, OutpointsBody, batch_outpoints, by_outpoint, entries_on,
         indexed_height, snapshot,
     },
     crate::{
@@ -21,11 +21,12 @@ use {
         js::JsValue,
         js_object,
         openapi::{Answer, ErrorBody},
-        reply::{ApiError, Reply},
+        reply::{ApiError, BatchAnswer, Reply},
     },
     axum::{
         body::Bytes,
         extract::{State, rejection::BytesRejection},
+        response::{IntoResponse, Response},
     },
     opi_runes::names::{spaced_name, symbol_char},
     sqlx::PgConnection,
@@ -70,8 +71,8 @@ pub(in crate::routes) struct OutputRune {
 struct Output {
     /// The outpoint, lowercase.
     outpoint: String,
-    /// By offset, then sequence number; empty for an output without
-    /// inscriptions.
+    /// By offset, then sequence number, the first 1000; empty for an output
+    /// without inscriptions.
     inscriptions: Vec<Inscription>,
     /// In the order the output holds them; empty for an output without
     /// runes.
@@ -189,15 +190,15 @@ pub(in crate::routes) async fn runes_on(
 pub async fn outputs(
     State(outputs): State<Outputs>,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Reply, ApiError> {
+) -> Result<Response, ApiError> {
     let (inscriptions_db, runes_db) = match (&outputs.inscriptions, &outputs.runes) {
         (Some(inscriptions), Some(runes)) => (inscriptions, runes),
-        (None, _) => return Ok(not_enabled(Module::Inscriptions)),
-        (_, None) => return Ok(not_enabled(Module::Runes)),
+        (None, _) => return Ok(not_enabled(Module::Inscriptions).into_response()),
+        (_, None) => return Ok(not_enabled(Module::Runes).into_response()),
     };
     let outpoints = match batch_outpoints(body) {
         Ok(outpoints) => outpoints,
-        Err(reply) => return Ok(reply),
+        Err(reply) => return Ok(reply.into_response()),
     };
     let ((inscriptions_height, entries), (runes_height, runes)) = futures::try_join!(
         async {
@@ -222,30 +223,28 @@ pub async fn outputs(
             .or_default()
             .push(row.into_json());
     }
-    let entries: Vec<JsValue> = group_by_outpoint(&outpoints, entries)
-        .into_iter()
-        .map(|(outpoint, inscriptions)| {
-            let runes = runes_of.get(&outpoint).cloned().unwrap_or_default();
+    let mut inscriptions_of = by_outpoint(entries);
+    let indexed_height = inscriptions_height.zip(runes_height).map(|(a, b)| a.min(b));
+    Ok(BatchAnswer::new(
+        "outputs",
+        &outpoints,
+        |outpoint| {
             js_object! {
-                "outpoint" => outpoint,
-                "inscriptions" => inscriptions,
-                "runes" => runes,
+                "outpoint" => outpoint.as_str(),
+                "inscriptions" => inscriptions_of.remove(outpoint).unwrap_or_default(),
+                "runes" => runes_of.remove(outpoint).unwrap_or_default(),
             }
             .into()
-        })
-        .collect();
-    let indexed_height = inscriptions_height.zip(runes_height).map(|(a, b)| a.min(b));
-    Ok(Reply::send_json(js_object! {
-        "error" => JsValue::Null,
-        "result" => js_object! {
-            "outputs" => entries,
+        },
+        js_object! {
             "indexed_height" => indexed_height,
             "heights" => js_object! {
                 "inscriptions" => inscriptions_height,
                 "runes" => runes_height,
             },
         },
-    }))
+    )
+    .into_response())
 }
 
 /// The answer without `module`.

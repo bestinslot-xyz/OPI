@@ -20,7 +20,7 @@ use crate::{
         TICKER_KEY,
     },
     database::{
-        extras_verified, get_brc20_database, prog_balances,
+        TransferValidity, extras_verified, get_brc20_database, prog_balances,
         timer::{start_timer, stop_timer},
     },
     engine_writes::guarded,
@@ -1992,6 +1992,16 @@ impl Brc20Indexer {
             }
 
             if protocol == PROTOCOL_BRC20_MODULE {
+                if block_height < self.config.first_brc20_prog_phase_one_height {
+                    tracing::debug!(
+                        "Skipping transfer {} as block height {} is less than first BRC20 Prog height {}",
+                        transfer.inscription_id,
+                        block_height,
+                        self.config.first_brc20_prog_phase_one_height
+                    );
+                    continue;
+                }
+
                 let Ok(Some(deployed_ticker)) =
                     get_brc20_database().lock().await.get_ticker(&ticker)
                 else {
@@ -2033,6 +2043,22 @@ impl Brc20Indexer {
                 };
 
                 if transfer.old_satpoint.as_ref().is_some() {
+                    let validity = get_brc20_database()
+                        .lock()
+                        .await
+                        .get_transfer_validity(
+                            &transfer.inscription_id,
+                            Brc20ProgWithdrawInscribeEvent::event_id(),
+                            Brc20ProgWithdrawTransferEvent::event_id(),
+                        )
+                        .await?;
+                    if !matches!(validity, TransferValidity::Valid) {
+                        tracing::debug!(
+                            "Skipping transfer {} as withdraw transfer is not valid",
+                            transfer.inscription_id
+                        );
+                        continue;
+                    }
                     let event = EventGenerator::brc20_prog_withdraw_transfer(
                         block_height,
                         &deployed_ticker,

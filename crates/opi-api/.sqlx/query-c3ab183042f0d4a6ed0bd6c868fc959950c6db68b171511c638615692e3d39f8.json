@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select v.id, v.prev_id, v.sequence_number, e.inscription_id,\n                e.\"number\", e.content_type as \"content_type?\",\n                e.media_type as \"media_type?\",\n                encode(p.txid, 'hex') || ':' || p.vout as \"old_outpoint?\",\n                p.\"offset\" as \"old_offset?\", p.pkscript as \"old_pkscript?\",\n                encode(v.txid, 'hex') || ':' || v.vout as \"new_outpoint!\",\n                v.\"offset\" as new_offset, v.pkscript as new_pkscript,\n                n.network_type as \"network_type!\"\n            from inscriptions_events v\n            join inscriptions_entries e on e.sequence_number = v.sequence_number\n            left join inscriptions_events p on p.id = v.prev_id\n            cross join (select network_type from inscriptions_network_type limit 1) n\n            where v.id > $2 and v.id <= $3\n              and v.id >= ($1::int8 << 32) and v.id < (($1::int8 + 1) << 32)\n            order by v.id limit $4;",
+  "query": "select v.id, v.prev_id, v.sequence_number, e.inscription_id,\n                e.\"number\", e.content_type as \"content_type?\",\n                e.media_type as \"media_type?\",\n                encode(p.txid, 'hex') || ':' || (p.vout::int8 & 4294967295) as \"old_outpoint?\",\n                p.\"offset\" as \"old_offset?\", p.pkscript as \"old_pkscript?\",\n                encode(v.txid, 'hex') || ':' || (v.vout::int8 & 4294967295) as \"new_outpoint!\",\n                v.\"offset\" as new_offset, v.pkscript as new_pkscript,\n                n.network_type as \"network_type!\"\n            from inscriptions_events v\n            join inscriptions_entries e on e.sequence_number = v.sequence_number\n            left join inscriptions_events p on p.id = v.prev_id\n            cross join (select network_type from inscriptions_network_type limit 1) n\n            where v.id > $2 and v.id <= $3\n              and v.id >= ($1::int8 << 32) and v.id < (($1::int8 + 1) << 32)\n            order by v.id limit $4;",
   "describe": {
     "columns": [
       {
@@ -173,5 +173,5 @@
       false
     ]
   },
-  "hash": "0bd75c1ccbb0521f3f461ebbee55a70b681a873e97fd849862fd32fd84030f2f"
+  "hash": "c3ab183042f0d4a6ed0bd6c868fc959950c6db68b171511c638615692e3d39f8"
 }

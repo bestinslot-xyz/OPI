@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use anyhow::{Context, anyhow, bail};
 use opi_core::{
-    BlockRef, BlockView, History, MAX_ROLLBACK_DEPTH, RuneCounter, RuneEvent, RuneEventKind,
-    metrics::PoolStats,
+    BATCH_BYTES, BlockRef, BlockView, History, MAX_ROLLBACK_DEPTH, ROW_BYTES, RuneCounter,
+    RuneEvent, RuneEventKind, byte_chunks, metrics::PoolStats,
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -12,8 +12,8 @@ use crate::RunesConfig;
 use crate::holders;
 use crate::report::{DB_VERSION, INDEXER_VERSION};
 use crate::rules::{
-    OutpointColumns, block_event_hash, complete_events, counters, cumulative_hash, event_str,
-    js_safe, outpoint_columns, outpoint_rows, spent_outpoints, symbol_hex, txid_bytes,
+    OutpointColumns, OutpointRow, block_event_hash, complete_events, counters, cumulative_hash,
+    event_str, js_safe, outpoint_columns, outpoint_rows, spent_outpoints, symbol_hex, txid_bytes,
 };
 
 const DB_INIT: &str = include_str!("db_init.sql");
@@ -536,18 +536,28 @@ async fn insert_entries(
     Ok(())
 }
 
-/// One row per output outpoint. `rune_ids` and `balances` travel as
-/// comma-joined text, since a rune id (`block:tx`) and a decimal amount hold
-/// no comma.
+/// One row per output outpoint, in statements of at most [`BATCH_BYTES`].
+/// `rune_ids` and `balances` travel as comma-joined text, since a rune id
+/// (`block:tx`) and a decimal amount hold no comma.
 async fn insert_outpoints(
     tx: &mut Transaction<'_, Postgres>,
     events: &[RuneEvent],
     height: i32,
 ) -> anyhow::Result<()> {
     let rows = outpoint_rows(events)?;
-    if rows.is_empty() {
-        return Ok(());
+    // a rune id and a u128 balance take at most 60 bytes of text
+    let row_bytes = |row: &OutpointRow| ROW_BYTES + row.pkscript.len() + 60 * row.rune_ids.len();
+    for chunk in byte_chunks(&rows, BATCH_BYTES, row_bytes) {
+        insert_outpoint_rows(tx, chunk, height).await?;
     }
+    Ok(())
+}
+
+async fn insert_outpoint_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    rows: &[OutpointRow],
+    height: i32,
+) -> anyhow::Result<()> {
     let mut txid = Vec::new();
     let mut vout = Vec::new();
     let mut pkscript = Vec::new();
@@ -557,7 +567,7 @@ async fn insert_outpoints(
         let (row_txid, row_vout) = outpoint_columns(&row.outpoint)?;
         txid.push(row_txid);
         vout.push(row_vout);
-        pkscript.push(row.pkscript);
+        pkscript.push(row.pkscript.as_slice());
         rune_ids.push(row.rune_ids.join(","));
         balances.push(
             row.balances
@@ -755,15 +765,32 @@ async fn apply_counters(
 }
 
 /// Inserts the events in order with ids continuing from the highest stored
-/// id (the first event gets id 0), so ids ascend in event order.
+/// id (the first event gets id 0), so ids ascend in event order. The events
+/// go out in statements of at most [`BATCH_BYTES`], each continuing from the
+/// ids the one before stored.
 async fn insert_events(
     tx: &mut Transaction<'_, Postgres>,
     events: &[RuneEvent],
     height: i32,
 ) -> anyhow::Result<()> {
-    if events.is_empty() {
-        return Ok(());
+    let row_bytes = |e: &RuneEvent| {
+        ROW_BYTES
+            + e.pkscript.as_ref().map_or(0, Vec::len)
+            + e.rune_id.len()
+            + e.outpoint.as_ref().map_or(0, String::len)
+            + e.txid.len()
+    };
+    for chunk in byte_chunks(events, BATCH_BYTES, row_bytes) {
+        insert_event_rows(tx, chunk, height).await?;
     }
+    Ok(())
+}
+
+async fn insert_event_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    events: &[RuneEvent],
+    height: i32,
+) -> anyhow::Result<()> {
     let event_type: Vec<i32> = events.iter().map(|e| i32::from(e.kind.id())).collect();
     let txid = events
         .iter()
@@ -781,7 +808,7 @@ async fn insert_events(
         outpoint_txid.push(txid);
         outpoint_vout.push(vout);
     }
-    let pkscript: Vec<Option<Vec<u8>>> = events.iter().map(|e| e.pkscript.clone()).collect();
+    let pkscript: Vec<Option<&[u8]>> = events.iter().map(|e| e.pkscript.as_deref()).collect();
     let rune_id: Vec<String> = events.iter().map(|e| e.rune_id.clone()).collect();
     let amount: Vec<String> = events.iter().map(|e| e.amount.to_string()).collect();
     sqlx::query(

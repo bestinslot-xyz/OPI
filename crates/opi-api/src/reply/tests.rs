@@ -128,6 +128,52 @@ fn an_error_with_a_newline_logs_as_one_line() {
     );
 }
 
+#[tokio::test]
+async fn a_batch_answer_is_the_json_of_its_object_and_renders_each_key_once() {
+    let keys = ["a", "b", "a", "a", "c", "b"];
+    let mut rendered = Vec::new();
+    let answer = BatchAnswer::new(
+        "entries",
+        &keys,
+        |key| {
+            rendered.push(key.to_string());
+            js_object! { "key" => *key, "items" => vec![JsValue::from(1), JsValue::Null] }.into()
+        },
+        js_object! {
+            "indexed_height" => 7,
+            "skipped" => JsValue::Undefined,
+            "heights" => js_object! { "x" => JsValue::Null },
+        },
+    );
+    assert_eq!(rendered, ["a", "b", "c"]);
+    let response = answer.into_response();
+    assert_eq!(
+        HttpBody::size_hint(response.body()).exact(),
+        Some(
+            r#"{"error":null,"result":{"entries":[],"indexed_height":7,"heights":{"x":null}}}"#
+                .len() as u64
+                + 6 * r#"{"key":"a","items":[1,null]}"#.len() as u64
+                + 5
+        )
+    );
+    let entries: Vec<JsValue> = keys
+        .iter()
+        .map(|key| {
+            js_object! { "key" => *key, "items" => vec![JsValue::from(1), JsValue::Null] }.into()
+        })
+        .collect();
+    let expected = Reply::send_json(js_object! {
+        "error" => JsValue::Null,
+        "result" => js_object! {
+            "entries" => entries,
+            "indexed_height" => 7,
+            "skipped" => JsValue::Undefined,
+            "heights" => js_object! { "x" => JsValue::Null },
+        },
+    });
+    assert_eq!(parts(response).await, parts(expected.into_response()).await);
+}
+
 #[test]
 fn encode_url_and_escape_html_match_express() {
     assert_eq!(

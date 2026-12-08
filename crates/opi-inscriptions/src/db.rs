@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, bail};
-use opi_core::{BlockRef, BlockView, History, metrics::PoolStats};
+use opi_core::{
+    BATCH_BYTES, BlockRef, BlockView, History, ROW_BYTES, byte_chunks, metrics::PoolStats,
+};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
@@ -55,13 +57,14 @@ pub struct Db {
     history: History,
 }
 
-/// An inscription's location after one of its events.
+/// An inscription's location after one of its events, its pkScript borrowed
+/// from the block's move.
 #[derive(Debug, Clone)]
-struct Location {
+struct Location<'a> {
     txid: Vec<u8>,
     vout: i32,
     offset: i64,
-    pkscript: Vec<u8>,
+    pkscript: &'a [u8],
     last_moved_height: i32,
     event_id: i64,
 }
@@ -76,10 +79,10 @@ struct Created {
 }
 
 /// One `inscriptions_events` row.
-struct Event {
+struct Event<'a> {
     sequence_number: i64,
     prev_id: Option<i64>,
-    location: Location,
+    location: Location<'a>,
 }
 
 impl Db {
@@ -606,7 +609,7 @@ async fn apply_moves(
             txid,
             vout,
             offset: i64::try_from(offset)?,
-            pkscript: m.pkscript.to_vec(),
+            pkscript: &m.pkscript,
             last_moved_height: height,
             event_id: id,
         };
@@ -660,16 +663,31 @@ async fn apply_moves(
 }
 
 /// Inserts the inscriptions created in the block at their locations after
-/// it.
+/// it, in statements of at most [`BATCH_BYTES`].
 async fn insert_created(
     tx: &mut Transaction<'_, Postgres>,
     created: &[Created],
-    locations: &HashMap<i64, Location>,
+    locations: &HashMap<i64, Location<'_>>,
     height: i32,
 ) -> anyhow::Result<()> {
-    if created.is_empty() {
-        return Ok(());
+    let row_bytes = |c: &Created| {
+        ROW_BYTES
+            + c.inscription_id.len()
+            + 2 * c.content_type.as_ref().map_or(0, String::len)
+            + locations[&c.sequence_number].pkscript.len()
+    };
+    for chunk in byte_chunks(created, BATCH_BYTES, row_bytes) {
+        insert_created_rows(tx, chunk, locations, height).await?;
     }
+    Ok(())
+}
+
+async fn insert_created_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    created: &[Created],
+    locations: &HashMap<i64, Location<'_>>,
+    height: i32,
+) -> anyhow::Result<()> {
     let mut sequence_number = Vec::new();
     let mut inscription_id = Vec::new();
     let mut number = Vec::new();
@@ -685,15 +703,15 @@ async fn insert_created(
     for c in created {
         let location = &locations[&c.sequence_number];
         sequence_number.push(c.sequence_number);
-        inscription_id.push(c.inscription_id.clone());
+        inscription_id.push(c.inscription_id.as_str());
         number.push(c.number);
         media.push(c.content_type.as_deref().and_then(media_type));
-        content_type.push(c.content_type.clone());
+        content_type.push(c.content_type.as_deref());
         charms.push(c.charms);
-        txid.push(location.txid.clone());
+        txid.push(location.txid.as_slice());
         vout.push(location.vout);
         offset.push(location.offset);
-        pkscript.push(location.pkscript.clone());
+        pkscript.push(location.pkscript);
         last_moved.push(location.last_moved_height);
         last_event.push(location.event_id);
     }
@@ -727,15 +745,25 @@ async fn insert_created(
 }
 
 /// Sets each stored inscription moved in the block to its location after
-/// the block, one update per inscription.
+/// the block, one update per inscription, in statements of at most
+/// [`BATCH_BYTES`].
 async fn update_moved(
     tx: &mut Transaction<'_, Postgres>,
     moved: &[i64],
-    locations: &HashMap<i64, Location>,
+    locations: &HashMap<i64, Location<'_>>,
 ) -> anyhow::Result<()> {
-    if moved.is_empty() {
-        return Ok(());
+    let row_bytes = |seq: &i64| ROW_BYTES + locations[seq].pkscript.len();
+    for chunk in byte_chunks(moved, BATCH_BYTES, row_bytes) {
+        update_moved_rows(tx, chunk, locations).await?;
     }
+    Ok(())
+}
+
+async fn update_moved_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    moved: &[i64],
+    locations: &HashMap<i64, Location<'_>>,
+) -> anyhow::Result<()> {
     let mut txid = Vec::new();
     let mut vout = Vec::new();
     let mut offset = Vec::new();
@@ -744,10 +772,10 @@ async fn update_moved(
     let mut last_event = Vec::new();
     for seq in moved {
         let location = &locations[seq];
-        txid.push(location.txid.clone());
+        txid.push(location.txid.as_slice());
         vout.push(location.vout);
         offset.push(location.offset);
-        pkscript.push(location.pkscript.clone());
+        pkscript.push(location.pkscript);
         last_moved.push(location.last_moved_height);
         last_event.push(location.event_id);
     }
@@ -780,7 +808,22 @@ async fn update_moved(
     Ok(())
 }
 
-async fn insert_events(tx: &mut Transaction<'_, Postgres>, events: &[Event]) -> anyhow::Result<()> {
+/// Inserts the block's events, in statements of at most [`BATCH_BYTES`].
+async fn insert_events(
+    tx: &mut Transaction<'_, Postgres>,
+    events: &[Event<'_>],
+) -> anyhow::Result<()> {
+    let row_bytes = |event: &Event| ROW_BYTES + event.location.pkscript.len();
+    for chunk in byte_chunks(events, BATCH_BYTES, row_bytes) {
+        insert_event_rows(tx, chunk).await?;
+    }
+    Ok(())
+}
+
+async fn insert_event_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    events: &[Event<'_>],
+) -> anyhow::Result<()> {
     let mut id = Vec::with_capacity(events.len());
     let mut sequence_number = Vec::with_capacity(events.len());
     let mut prev_id = Vec::with_capacity(events.len());
@@ -794,8 +837,8 @@ async fn insert_events(tx: &mut Transaction<'_, Postgres>, events: &[Event]) -> 
         prev_id.push(event.prev_id);
         offset.push(event.location.offset);
         vout.push(event.location.vout);
-        txid.push(event.location.txid.clone());
-        pkscript.push(event.location.pkscript.clone());
+        txid.push(event.location.txid.as_slice());
+        pkscript.push(event.location.pkscript);
     }
     sqlx::query(
         "INSERT INTO inscriptions_events (id, sequence_number, prev_id, \"offset\", vout, \
