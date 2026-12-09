@@ -643,6 +643,20 @@ async fn a_wallet_pages_newest_first_and_filters_match_a_sql_count() {
                 ("&content_type=IMAGE/", "media_type like 'image/%'"),
                 ("&content_type=im_ge/", "media_type like 'im\\_ge/%'"),
                 ("&content_type=image/png", "media_type = 'image/png'"),
+                (
+                    "&content_type=application/json",
+                    "media_type = 'application/json'",
+                ),
+                ("&content_type=text/html", "media_type = 'text/html'"),
+                ("&content_type=image/jpeg", "media_type = 'image/jpeg'"),
+                (
+                    "&content_type=image/png&cursed=true",
+                    "media_type = 'image/png' and \"number\" < 0",
+                ),
+                (
+                    "&content_type=text/plain&cursed=false&from_height=5&to_height=13",
+                    "media_type = 'text/plain' and \"number\" >= 0 and genesis_height between 5 and 13",
+                ),
                 ("&cursed=true", "\"number\" < 0"),
                 ("&cursed=false", "\"number\" >= 0"),
                 (
@@ -709,6 +723,65 @@ async fn a_wallet_pages_newest_first_and_filters_match_a_sql_count() {
         .await;
         assert_eq!(page["inscriptions"], json!([inscription_1()]));
         assert_eq!(page["has_more"], false);
+    })
+    .await;
+}
+
+/// A wallet's pages of one exact media type, among many rows of other
+/// types, hold the rows SQL lists for it, from any cursor; a media type
+/// longer than the 256 characters the index keys on is told apart from the
+/// 256-character filter it starts with.
+#[tokio::test]
+async fn a_wallet_pages_an_exact_media_type_among_other_types() {
+    with_fixture("wallet_exact", &[INSCRIPTIONS], |app, pool| async move {
+        let long = format!("x/{}", "a".repeat(254));
+        let longer = format!("{long}b");
+        // wallet B gains sequence numbers 100 to 159, cycling through five
+        // media types
+        sqlx::query(
+            "INSERT INTO inscriptions_entries (sequence_number, inscription_id, \"number\",
+                 content_type, media_type, charms, txid, vout, \"offset\", pkscript,
+                 genesis_height, last_moved_height, last_event_id)
+             SELECT s, lpad(to_hex(2000 + s), 64, '0') || 'i0', 1000 + s, t.m, t.m, 0,
+                 decode(lpad(to_hex(3000 + s), 64, '0'), 'hex'), 0, 0,
+                 decode($1, 'hex'), 5, 5, 0
+             FROM generate_series(100, 159) s,
+                 LATERAL (SELECT (ARRAY['text/plain', 'application/json', $2, $3,
+                     NULL])[s % 5 + 1] AS m) t",
+        )
+        .bind(WALLET_B)
+        .bind(&long)
+        .bind(&longer)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for media in ["text/plain", "application/json", long.as_str()] {
+            let expected: Vec<i64> = sqlx::query_scalar(
+                "select sequence_number from inscriptions_entries
+                     where pkscript = decode($1, 'hex') and media_type = $2
+                     order by sequence_number desc",
+            )
+            .bind(WALLET_B)
+            .bind(media)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert!(expected.len() >= 12, "{media}: {expected:?}");
+            let uri = format!("/v1/inscriptions/wallet?pkscript={WALLET_B}&content_type={media}");
+            assert_eq!(wallet_pages(&app, &uri).await.concat(), expected, "{uri}");
+            // a page from a cursor between the type's rows
+            let after = expected[3] + 1;
+            let page = result(&app, &format!("{uri}&after={after}&limit=5")).await;
+            let listed: Vec<i64> = page["inscriptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["sequence_number"].as_i64().unwrap())
+                .collect();
+            assert_eq!(listed, expected[3..8], "{uri}&after={after}");
+            assert_eq!(page["has_more"], true);
+            assert_eq!(page["next_after"], expected[7].to_string());
+        }
     })
     .await;
 }

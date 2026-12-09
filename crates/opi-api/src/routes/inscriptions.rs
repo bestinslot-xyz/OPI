@@ -900,34 +900,72 @@ async fn wallet(State(db): State<Db>, JsQuery(query): JsQuery) -> Result<Reply, 
         Wallet::Address(address) => (Some(address.clone()), None),
         Wallet::PkScript(pkscript) => (None, Some(pkscript.clone())),
     };
-    // inscriptions_entries_pkscript_sha256_seq_idx, read backwards from the
-    // cursor. The wallet is bounded as a (sha256(pkscript), sequence_number)
-    // range and the order names sha256(pkscript), so the planner reads the
-    // composite index instead of walking the primary key; `pkscript = $1`
-    // keeps the wallet's own rows. An address resolves to its pkScript first.
-    let rows = match request.wallet.pkscript_bytes(&network) {
-        None => Vec::new(),
-        Some(script) => {
+    // An address resolves to its pkScript first; `pkscript = $1` keeps the
+    // wallet's own rows among those of its script's SHA-256.
+    let rows = match (request.wallet.pkscript_bytes(&network), exact) {
+        (None, _) => Vec::new(),
+        // inscriptions_entries_pkscript_sha256_media_seq_idx, read backwards
+        // from the cursor. The wallet's rows of the media type are bounded as
+        // a (sha256(pkscript), left(media_type, 256), sequence_number) range
+        // and the order names all three, so the planner seeks straight to
+        // them however many rows of other types the wallet holds;
+        // `media_type = $3` keeps the full media type.
+        (Some(script), Some(media)) => {
             sqlx::query_as!(
                 EntryRow,
                 r#"select e.sequence_number, e.inscription_id, e."number", e.content_type,
                         e.media_type, e.charms,
                         encode(e.txid, 'hex') || ':' || (e.vout::int8 & 4294967295) as "outpoint!", e."offset",
                         e.pkscript, e.genesis_height, e.last_moved_height,
-                        $9::text as "network!"
+                        $8::text as "network!"
+                    from inscriptions_entries e
+                    where (sha256(e.pkscript), left(e.media_type, 256), e.sequence_number)
+                            < (sha256($1), left($3, 256), $2)
+                      and (sha256(e.pkscript), left(e.media_type, 256), e.sequence_number)
+                            > (sha256($1), left($3, 256), -1)
+                      and e.pkscript = $1
+                      and e.media_type = $3
+                      and e.genesis_height between $4 and $5
+                      and ($6::bool is null or (e."number" < 0) = $6)
+                    order by sha256(e.pkscript) desc, left(e.media_type, 256) desc,
+                        e.sequence_number desc
+                    limit $7;"#,
+                script,
+                after,
+                media,
+                from_height,
+                to_height,
+                request.cursed,
+                fetch,
+                network,
+            )
+            .fetch_all(&mut *tx)
+            .await?
+        }
+        // inscriptions_entries_pkscript_sha256_seq_idx, read backwards from
+        // the cursor. The wallet is bounded as a (sha256(pkscript),
+        // sequence_number) range and the order names sha256(pkscript), so the
+        // planner reads the composite index instead of walking the primary
+        // key. Serves no filter and a prefix filter.
+        (Some(script), None) => {
+            sqlx::query_as!(
+                EntryRow,
+                r#"select e.sequence_number, e.inscription_id, e."number", e.content_type,
+                        e.media_type, e.charms,
+                        encode(e.txid, 'hex') || ':' || (e.vout::int8 & 4294967295) as "outpoint!", e."offset",
+                        e.pkscript, e.genesis_height, e.last_moved_height,
+                        $8::text as "network!"
                     from inscriptions_entries e
                     where (sha256(e.pkscript), e.sequence_number) < (sha256($1), $2)
                       and (sha256(e.pkscript), e.sequence_number) > (sha256($1), -1)
                       and e.pkscript = $1
-                      and ($3::text is null or e.media_type = $3)
-                      and ($4::text is null or e.media_type like $4)
-                      and e.genesis_height between $5 and $6
-                      and ($7::bool is null or (e."number" < 0) = $7)
+                      and ($3::text is null or e.media_type like $3)
+                      and e.genesis_height between $4 and $5
+                      and ($6::bool is null or (e."number" < 0) = $6)
                     order by sha256(e.pkscript) desc, e.sequence_number desc
-                    limit $8;"#,
+                    limit $7;"#,
                 script,
                 after,
-                exact,
                 prefix,
                 from_height,
                 to_height,

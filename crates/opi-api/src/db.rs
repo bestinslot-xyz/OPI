@@ -65,7 +65,7 @@ pub async fn set_local_statement_timeout(
     Ok(())
 }
 
-/// A module's database: a Postgres pool, or a test double that answers
+/// A module's database: Postgres pools, or a test double that answers
 /// only [`Db::latest_block_height`].
 #[derive(Clone)]
 pub struct Db {
@@ -75,16 +75,25 @@ pub struct Db {
 enum Inner {
     Pg {
         pool: PgPool,
+        /// The pool [`Db::latest_block_height`] reads on, apart from the
+        /// route pool so that slow route queries holding every route
+        /// connection leave `/v1/status` answering.
+        height_pool: PgPool,
         /// The integer input rules of the server, read once.
         int_rules: OnceCell<IntRules>,
     },
     Fake(Box<FakeHeights>),
 }
 
+/// The connections of the pool [`Db::latest_block_height`] reads on.
+pub const HEIGHT_POOL_CONNECTIONS: u32 = 2;
+
 impl Db {
-    /// A pool for `config` that connects on first use, as node-pg's does:
-    /// at most `max` connections, and a query fails when no connection is
-    /// available within the connect timeout.
+    /// Two pools for `config` that connect on first use, as node-pg's does:
+    /// the route pool of at most `max` connections, and the
+    /// [`latest_block_height`](Self::latest_block_height) pool of
+    /// [`HEIGHT_POOL_CONNECTIONS`]. A query fails when its pool has no
+    /// connection available within the connect timeout.
     pub fn connect_lazy(config: &DbConfig) -> Result<Db> {
         let mut options = PgConnectOptions::new()
             .host(&config.host)
@@ -114,17 +123,32 @@ impl Db {
         if let Some(password) = config.password.as_deref().filter(|p| !p.is_empty()) {
             options = options.password(password);
         }
+        let acquire_timeout = Duration::from_millis(config.connection_timeout_ms);
         let pool = PgPoolOptions::new()
             .max_connections(config.max_connections()?)
-            .acquire_timeout(Duration::from_millis(config.connection_timeout_ms))
+            .acquire_timeout(acquire_timeout)
+            .connect_lazy_with(options.clone());
+        let height_pool = PgPoolOptions::new()
+            .max_connections(HEIGHT_POOL_CONNECTIONS)
+            .acquire_timeout(acquire_timeout)
             .connect_lazy_with(options);
-        Ok(Db::from_pool(pool))
+        Ok(Db::from_pools(pool, height_pool))
     }
 
+    /// A database whose routes and
+    /// [`latest_block_height`](Self::latest_block_height) share `pool`.
     pub fn from_pool(pool: PgPool) -> Db {
+        Db::from_pools(pool.clone(), pool)
+    }
+
+    /// A database whose routes query `pool` and whose
+    /// [`latest_block_height`](Self::latest_block_height) reads on
+    /// `height_pool`.
+    pub fn from_pools(pool: PgPool, height_pool: PgPool) -> Db {
         Db {
             inner: Arc::new(Inner::Pg {
                 pool,
+                height_pool,
                 int_rules: OnceCell::new(),
             }),
         }
@@ -139,7 +163,9 @@ impl Db {
     pub async fn int_rules(&self) -> Result<IntRules> {
         let (pool, int_rules) = match &*self.inner {
             Inner::Fake(_) => return Ok(IntRules::Pg14),
-            Inner::Pg { pool, int_rules } => (pool, int_rules),
+            Inner::Pg {
+                pool, int_rules, ..
+            } => (pool, int_rules),
         };
         let rules = int_rules
             .get_or_try_init(|| async {
@@ -187,11 +213,12 @@ impl Db {
 
     /// `(await query('SELECT max(block_height) as max_block_height FROM
     /// <module>_block_hashes;')).rows[0].max_block_height`: a number, or
-    /// null for an empty table.
+    /// null for an empty table. Reads on the height pool, so it waits for
+    /// no route query.
     pub async fn latest_block_height(&self, module: Module) -> Result<JsValue> {
         let pool = match &*self.inner {
             Inner::Fake(heights) => return heights(module),
-            Inner::Pg { pool, .. } => pool,
+            Inner::Pg { height_pool, .. } => height_pool,
         };
         let height: Option<i32> =
             match module {

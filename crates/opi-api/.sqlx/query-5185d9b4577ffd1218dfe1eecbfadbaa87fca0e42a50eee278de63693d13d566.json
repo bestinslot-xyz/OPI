@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select e.sequence_number, e.inscription_id, e.\"number\", e.content_type,\n                        e.media_type, e.charms,\n                        encode(e.txid, 'hex') || ':' || (e.vout::int8 & 4294967295) as \"outpoint!\", e.\"offset\",\n                        e.pkscript, e.genesis_height, e.last_moved_height,\n                        $9::text as \"network!\"\n                    from inscriptions_entries e\n                    where (sha256(e.pkscript), e.sequence_number) < (sha256($1), $2)\n                      and (sha256(e.pkscript), e.sequence_number) > (sha256($1), -1)\n                      and e.pkscript = $1\n                      and ($3::text is null or e.media_type = $3)\n                      and ($4::text is null or e.media_type like $4)\n                      and e.genesis_height between $5 and $6\n                      and ($7::bool is null or (e.\"number\" < 0) = $7)\n                    order by sha256(e.pkscript) desc, e.sequence_number desc\n                    limit $8;",
+  "query": "select e.sequence_number, e.inscription_id, e.\"number\", e.content_type,\n                        e.media_type, e.charms,\n                        encode(e.txid, 'hex') || ':' || (e.vout::int8 & 4294967295) as \"outpoint!\", e.\"offset\",\n                        e.pkscript, e.genesis_height, e.last_moved_height,\n                        $8::text as \"network!\"\n                    from inscriptions_entries e\n                    where (sha256(e.pkscript), left(e.media_type, 256), e.sequence_number)\n                            < (sha256($1), left($3, 256), $2)\n                      and (sha256(e.pkscript), left(e.media_type, 256), e.sequence_number)\n                            > (sha256($1), left($3, 256), -1)\n                      and e.pkscript = $1\n                      and e.media_type = $3\n                      and e.genesis_height between $4 and $5\n                      and ($6::bool is null or (e.\"number\" < 0) = $6)\n                    order by sha256(e.pkscript) desc, left(e.media_type, 256) desc,\n                        e.sequence_number desc\n                    limit $7;",
   "describe": {
     "columns": [
       {
@@ -131,7 +131,6 @@
         "Bytea",
         "Int8",
         "Text",
-        "Text",
         "Int4",
         "Int4",
         "Bool",
@@ -154,5 +153,5 @@
       null
     ]
   },
-  "hash": "7ee0051aea2cbfbd99f3ee0da44b083204b74d20f651fdb51c5e383170717bca"
+  "hash": "5185d9b4577ffd1218dfe1eecbfadbaa87fca0e42a50eee278de63693d13d566"
 }

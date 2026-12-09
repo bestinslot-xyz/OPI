@@ -24,7 +24,7 @@ const DB_INIT: &str = include_str!("db_init.sql");
 /// primary keys alone, so a module far behind the chain drops these: every
 /// move then updates its entry in place and appends its event to the end of
 /// the primary key, with no random index writes.
-const SECONDARY_INDEXES: [(&str, &str); 4] = [
+const SECONDARY_INDEXES: [(&str, &str); 5] = [
     (
         "inscriptions_entries_outpoint_idx",
         "CREATE INDEX inscriptions_entries_outpoint_idx ON public.inscriptions_entries USING btree (txid, vout);",
@@ -32,6 +32,10 @@ const SECONDARY_INDEXES: [(&str, &str); 4] = [
     (
         "inscriptions_entries_pkscript_sha256_seq_idx",
         "CREATE INDEX inscriptions_entries_pkscript_sha256_seq_idx ON public.inscriptions_entries USING btree (sha256(pkscript), sequence_number);",
+    ),
+    (
+        "inscriptions_entries_pkscript_sha256_media_seq_idx",
+        "CREATE INDEX inscriptions_entries_pkscript_sha256_media_seq_idx ON public.inscriptions_entries USING btree (sha256(pkscript), left(media_type, 256), sequence_number);",
     ),
     (
         "inscriptions_events_sequence_number_id_idx",
