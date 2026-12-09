@@ -28,6 +28,10 @@ CREATE INDEX inscriptions_entries_outpoint_idx ON public.inscriptions_entries US
 -- a wallet's inscriptions, by the script's SHA-256: a 32-byte key fits btree
 -- for a script of any length
 CREATE INDEX inscriptions_entries_pkscript_sha256_seq_idx ON public.inscriptions_entries USING btree (sha256(pkscript), sequence_number);
+-- a wallet's inscriptions of one media type, by the script's SHA-256; the
+-- media type's first 256 characters (at most 1024 bytes) keep the key under
+-- the btree limit for a media type of any length
+CREATE INDEX inscriptions_entries_pkscript_sha256_media_seq_idx ON public.inscriptions_entries USING btree (sha256(pkscript), left(media_type, 256), sequence_number);
 
 -- One row per creation and transfer, holding the location the inscription
 -- moved to. `id` is the block height in its high 32 bits and the move's

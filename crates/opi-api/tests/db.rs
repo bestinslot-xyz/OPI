@@ -174,6 +174,28 @@ async fn plan_cache_mode_reads_the_startup_option() {
 }
 
 #[tokio::test]
+async fn latest_block_height_answers_while_every_route_connection_is_held() {
+    let Ok(url) = std::env::var("OPI_API_TEST_DATABASE_URL") else {
+        eprintln!("OPI_API_TEST_DATABASE_URL is unset; skipping");
+        return;
+    };
+    let lazy = |max: u32| {
+        PgPoolOptions::new()
+            .max_connections(max)
+            .acquire_timeout(std::time::Duration::from_millis(500))
+            .connect_lazy(&url)
+            .unwrap()
+    };
+    let routes = lazy(1);
+    let db = Db::from_pools(routes.clone(), lazy(1));
+    let held = routes.acquire().await.unwrap();
+    // the route pool has no connection to give
+    assert!(db.pool().unwrap().acquire().await.is_err());
+    db.latest_block_height(Module::Brc20).await.unwrap();
+    drop(held);
+}
+
+#[tokio::test]
 async fn latest_block_height_reads_each_module() {
     for (module, var) in [
         (Module::Brc20, "OPI_API_TEST_BRC20_URL"),

@@ -1690,7 +1690,7 @@ win, and a missing file is ignored.
 | `OPI_MODULES` | the modules to serve, as for `opi-indexer`, default `brc20` |
 | `OPI_ENV_FILE` | alternative `.env` path; only works as a process environment variable |
 | `DB_*`, `BITMAP_DB_*`, `SNS_DB_*`, `RUNES_DB_*`, `INSCRIPTIONS_DB_*` | the module databases; the database name is required for each enabled module |
-| `DB_MAX_CONNECTIONS` | maximum connections per module database pool, default `10` |
+| `DB_MAX_CONNECTIONS` | maximum connections per module database pool, default `10`. Each module database also has a pool of 2 connections that reads only the latest indexed block height (for `/v1/status`, among others), so slow routes never hold up `/v1/status` |
 | `DB_STATEMENT_TIMEOUT_MS` | the Postgres `statement_timeout` of every API database connection, in milliseconds, default `30000`; `0` sets none. A holders snapshot runs with `API_SNAPSHOT_TIMEOUT_MS` instead |
 | `API_HOST` | listen address, default `127.0.0.1` |
 | `API_PORT` | listen port, default `8000` |

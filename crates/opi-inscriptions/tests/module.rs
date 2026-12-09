@@ -769,12 +769,13 @@ fn chain(height: u32) -> Arc<Chain> {
     Arc::new(Chain(AtomicU32::new(height)))
 }
 
-/// The four location and history indexes the module drops while it catches
+/// The five location and history indexes the module drops while it catches
 /// up, those of them the database holds.
 async fn secondary_indexes(conn: &mut PgConnection) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT indexname::text FROM pg_indexes WHERE indexname IN \
          ('inscriptions_entries_outpoint_idx', 'inscriptions_entries_pkscript_sha256_seq_idx', \
+          'inscriptions_entries_pkscript_sha256_media_seq_idx', \
           'inscriptions_events_sequence_number_id_idx', 'inscriptions_events_pkscript_sha256_id_idx') \
          ORDER BY indexname",
     )
@@ -783,8 +784,9 @@ async fn secondary_indexes(conn: &mut PgConnection) -> Vec<String> {
     .unwrap()
 }
 
-const ALL_SECONDARY: [&str; 4] = [
+const ALL_SECONDARY: [&str; 5] = [
     "inscriptions_entries_outpoint_idx",
+    "inscriptions_entries_pkscript_sha256_media_seq_idx",
     "inscriptions_entries_pkscript_sha256_seq_idx",
     "inscriptions_events_pkscript_sha256_id_idx",
     "inscriptions_events_sequence_number_id_idx",
@@ -837,6 +839,65 @@ async fn a_move_to_a_script_longer_than_a_btree_key_is_indexed() {
         .await
         .unwrap();
         assert_eq!(received, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_media_type_longer_than_a_btree_key_is_indexed() {
+    with_database("long_media_type", |name| async move {
+        let mut module = InscriptionsModule::new(config(&name), None).await.unwrap();
+        let mut conn = connect(&name).await;
+        assert_eq!(secondary_indexes(&mut conn).await, ALL_SECONDARY);
+        // lowercase hex of incompressible bytes: a media type Postgres
+        // cannot compress below the btree key limit
+        let long = hex::encode(incompressible_script(5_000)).into_bytes();
+        module
+            .apply(&view(
+                1,
+                vec![create("aa", 0, 0, &long, satpoint("aa", 0, 0))],
+            ))
+            .await
+            .unwrap();
+        let stored: i32 = sqlx::query_scalar(
+            "SELECT length(media_type) FROM inscriptions_entries WHERE sequence_number = 0",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(stored, 10_000);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connecting_builds_the_media_type_index_an_existing_database_lacks() {
+    with_database("media_reindex", |name| async move {
+        drop(InscriptionsModule::new(config(&name), None).await.unwrap());
+        let mut conn = connect(&name).await;
+        sqlx::raw_sql("DROP INDEX inscriptions_entries_pkscript_sha256_media_seq_idx;")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(
+            !secondary_indexes(&mut conn)
+                .await
+                .contains(&"inscriptions_entries_pkscript_sha256_media_seq_idx".to_string())
+        );
+
+        drop(InscriptionsModule::new(config(&name), None).await.unwrap());
+        assert_eq!(secondary_indexes(&mut conn).await, ALL_SECONDARY);
+        let definition: String = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes \
+             WHERE indexname = 'inscriptions_entries_pkscript_sha256_media_seq_idx'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(
+            definition.ends_with("(sha256(pkscript), \"left\"(media_type, 256), sequence_number)"),
+            "{definition}"
+        );
     })
     .await;
 }
