@@ -905,11 +905,12 @@ async fn wallet(State(db): State<Db>, JsQuery(query): JsQuery) -> Result<Reply, 
     let rows = match (request.wallet.pkscript_bytes(&network), exact) {
         (None, _) => Vec::new(),
         // inscriptions_entries_pkscript_sha256_media_seq_idx, read backwards
-        // from the cursor. The wallet's rows of the media type are bounded as
-        // a (sha256(pkscript), left(media_type, 256), sequence_number) range
-        // and the order names all three, so the planner seeks straight to
-        // them however many rows of other types the wallet holds;
-        // `media_type = $3` keeps the full media type.
+        // from the cursor. Equality on the index's first two columns
+        // (sha256(pkscript), left(media_type, 256)) and a range on
+        // sequence_number let the planner read the index backward with no
+        // sort, straight to the wallet's rows of the media type however many
+        // rows of other types the wallet holds; `media_type = $3` keeps the
+        // full media type.
         (Some(script), Some(media)) => {
             sqlx::query_as!(
                 EntryRow,
@@ -919,16 +920,14 @@ async fn wallet(State(db): State<Db>, JsQuery(query): JsQuery) -> Result<Reply, 
                         e.pkscript, e.genesis_height, e.last_moved_height,
                         $8::text as "network!"
                     from inscriptions_entries e
-                    where (sha256(e.pkscript), left(e.media_type, 256), e.sequence_number)
-                            < (sha256($1), left($3, 256), $2)
-                      and (sha256(e.pkscript), left(e.media_type, 256), e.sequence_number)
-                            > (sha256($1), left($3, 256), -1)
+                    where sha256(e.pkscript) = sha256($1)
+                      and left(e.media_type, 256) = left($3, 256)
+                      and e.sequence_number < $2 and e.sequence_number > -1
                       and e.pkscript = $1
                       and e.media_type = $3
                       and e.genesis_height between $4 and $5
                       and ($6::bool is null or (e."number" < 0) = $6)
-                    order by sha256(e.pkscript) desc, left(e.media_type, 256) desc,
-                        e.sequence_number desc
+                    order by e.sequence_number desc
                     limit $7;"#,
                 script,
                 after,
