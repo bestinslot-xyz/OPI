@@ -786,6 +786,118 @@ async fn a_wallet_pages_an_exact_media_type_among_other_types() {
     .await;
 }
 
+/// The SQL of the wallet route's exact media type query, as the route's
+/// source spells it.
+fn exact_media_type_query() -> &'static str {
+    let source = include_str!("../src/routes/inscriptions.rs");
+    let arm = &source[source
+        .find("(Some(script), Some(media)) =>")
+        .expect("the exact media type arm")..];
+    let start = arm.find("r#\"").unwrap() + 3;
+    let end = start + arm[start..].find("\"#").unwrap();
+    &arm[start..end]
+}
+
+/// The wallet route's exact media type query reads the media type index,
+/// and no other, for a wallet of many rows of a common type and few of a
+/// rare one, after ANALYZE gives the planner the table's real statistics.
+#[tokio::test]
+async fn an_exact_media_type_query_reads_the_media_type_index() {
+    with_fixture("wallet_plan", &[INSCRIPTIONS], |app, pool| async move {
+        let heavy = format!("0014{}", "dd".repeat(20));
+        // 300000 rows: every 6th in one wallet, a 20th of those
+        // application/json and the rest text/plain; the others spread over
+        // 2000 wallets of mixed types
+        sqlx::query(
+            "INSERT INTO inscriptions_entries (sequence_number, inscription_id, \"number\",
+                 content_type, media_type, charms, txid, vout, \"offset\", pkscript,
+                 genesis_height, last_moved_height, last_event_id)
+             SELECT s, lpad(to_hex(s), 64, '0') || 'i1', 1000 + s, t.m, t.m, 0,
+                 decode(lpad(to_hex(s), 64, '0'), 'hex'), 1, 0,
+                 CASE WHEN s % 6 = 0 THEN decode($1, 'hex')
+                      ELSE decode('0014' || lpad(to_hex(s % 2000), 40, '0'), 'hex') END,
+                 5, 5, 0
+             FROM generate_series(1000, 300999) s,
+                 LATERAL (SELECT CASE
+                     WHEN s % 6 = 0 THEN
+                         CASE WHEN s % 120 = 0 THEN 'application/json' ELSE 'text/plain' END
+                     ELSE (ARRAY['text/plain', 'image/png', 'application/json', 'text/html',
+                         'image/webp'])[s % 5 + 1] END AS m) t",
+        )
+        .bind(&heavy)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE inscriptions_entries")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let explain = format!("EXPLAIN {}", exact_media_type_query());
+        for media in ["application/json", "text/plain", "image/png"] {
+            let mut tx = pool.begin().await.unwrap();
+            // as every API connection plans
+            sqlx::query("SET LOCAL plan_cache_mode = force_custom_plan")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
+                .bind(hex::decode(&heavy).unwrap())
+                .bind(i64::MAX)
+                .bind(media)
+                .bind(0i32)
+                .bind(i32::MAX)
+                .bind(None::<bool>)
+                .bind(501i64)
+                .bind("regtest")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+            let plan = plan.join("\n");
+            // the scan's shape (backward index scan, or a bitmap scan and a
+            // top-N sort) follows the planner's row estimates; the index it
+            // reads holds only the wallet's rows of the media type
+            assert!(
+                plan.contains("using inscriptions_entries_pkscript_sha256_media_seq_idx")
+                    || plan.contains("on inscriptions_entries_pkscript_sha256_media_seq_idx"),
+                "{media}:\n{plan}"
+            );
+            for other in [
+                "inscriptions_entries_pkscript_sha256_seq_idx",
+                "inscriptions_entries_pk ",
+                "Seq Scan",
+            ] {
+                assert!(!plan.contains(other), "{media} reads {other}:\n{plan}");
+            }
+            tx.rollback().await.unwrap();
+
+            // and the route lists what SQL does
+            let expected: Vec<i64> = sqlx::query_scalar(
+                "select sequence_number from inscriptions_entries
+                     where pkscript = decode($1, 'hex') and media_type = $2
+                     order by sequence_number desc limit 500",
+            )
+            .bind(&heavy)
+            .bind(media)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let page = result(
+                &app,
+                &format!("/v1/inscriptions/wallet?pkscript={heavy}&content_type={media}&limit=500"),
+            )
+            .await;
+            let listed: Vec<i64> = page["inscriptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["sequence_number"].as_i64().unwrap())
+                .collect();
+            assert_eq!(listed, expected, "{media}");
+        }
+    })
+    .await;
+}
+
 /// The creation of sequence number 1 at height 2 on `150:0`, as a history
 /// event.
 fn creation_of_1() -> Value {
