@@ -164,6 +164,54 @@ async fn balances_answer(pool: &PgPool, height: i32) -> String {
     )
 }
 
+/// Many owners, each with several tickers, under a collation that orders
+/// both differently from their bytes.
+#[tokio::test]
+async fn the_balances_hash_orders_owners_and_tickers_by_code_unit() {
+    with_seeded_pool(
+        Module::Brc20,
+        "tip_cache_order",
+        Some("en_US.UTF-8"),
+        &[
+            include_str!("../../opi-brc20/src/database/sql/db_init.sql"),
+            r#"
+INSERT INTO brc20_block_hashes (block_height, block_hash) VALUES (100, 'h100');
+INSERT INTO brc20_current_balances (pkscript, wallet, tick, overall_balance, available_balance, block_height)
+SELECT encode(sha256(owner::text::bytea), 'hex'), 'w' || owner, tick, (owner + n) % 4, owner % 2, 100
+FROM generate_series(1, 200) owner,
+     unnest(ARRAY['ordi', 'ORDX', '_a-b', 'é', '😀']) WITH ORDINALITY t(tick, n);
+INSERT INTO brc20_prog_current_balances (wallet, ticker, amount, block_height)
+SELECT '0x' || left(encode(sha256(owner::text::bytea), 'hex'), 40), tick, (owner + n) % 4, 100
+FROM generate_series(1, 200) owner,
+     unnest(ARRAY['ordi', 'ORDX', '_a-b', 'é', '😀']) WITH ORDINALITY t(tick, n);
+"#,
+        ],
+        2,
+        |app, pool| async move {
+            // UTF-8 byte order is UTF-16 order for these tickers
+            let hash: String = sqlx::query_scalar(
+                r#"select encode(sha256(convert_to(string_agg(entry, '|'
+                        order by part, owner collate "C", tick collate "C"), 'UTF8')), 'hex')
+                   from (select 1 as part, pkscript as owner, tick,
+                                concat_ws(';', pkscript, tick, overall_balance, available_balance) as entry
+                         from brc20_current_balances where overall_balance <> 0
+                         union all
+                         select 2, wallet, ticker, concat_ws(';', 'prog', wallet, ticker, amount)
+                         from brc20_prog_current_balances where amount <> 0) e"#,
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let answer = body(&app, BALANCES).await;
+            assert!(
+                answer.contains(&format!(r#""current_balances_hash":"{hash}""#)),
+                "{answer}"
+            );
+        },
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn balances_written_ahead_of_the_tip_are_not_cached() {
     with_seeded_pool(

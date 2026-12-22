@@ -31,7 +31,7 @@ use {
         reply::{ApiError, Reply},
     },
     axum::extract::State,
-    futures::future::BoxFuture,
+    futures::{TryStreamExt, future::BoxFuture},
     sha2::{Digest, Sha256},
     sqlx::{PgConnection, PgExecutor},
     utoipa::ToSchema,
@@ -987,80 +987,87 @@ async fn get_hash_of_all_activity(
     }))
 }
 
-/// A brc20_current_balances row as get_hash_of_all_current_balances reads
-/// it.
-struct BalanceRow {
-    pkscript: String,
-    tick: String,
-    overall_balance: JsValue,
-    available_balance: JsValue,
+/// The sha256 of every nonzero BRC-20 balance followed by every nonzero
+/// BRC2.0 balance, joined by `|`, built from rows as they arrive. Each table
+/// hashes in JavaScript string order of owner (pkscript or wallet) then
+/// ticker. Its rows arrive in owner order, and one owner's entries at a time
+/// are held to sort them by ticker.
+#[derive(Default)]
+struct BalancesHash {
+    sha256: Sha256,
+    /// Whether an entry is hashed, so the next one follows a separator.
+    started: bool,
+    owner: Option<String>,
+    /// The ticker and entry of each of `owner`'s balances.
+    entries: Vec<(String, String)>,
 }
 
-/// A brc20_prog_current_balances row as get_hash_of_all_current_balances
-/// reads it.
-struct ProgBalanceRow {
-    wallet: String,
-    ticker: String,
-    /// The balance as a plain decimal integer.
-    balance: String,
-}
+impl BalancesHash {
+    /// Adds the `pkscript;tick;overall;available` entry of a balance.
+    fn brc20(
+        &mut self,
+        pkscript: &str,
+        tick: &str,
+        overall_balance: &str,
+        available_balance: &str,
+    ) -> anyhow::Result<()> {
+        let entry = format!("{pkscript};{tick};{overall_balance};{available_balance}");
+        self.push(pkscript, tick, entry)
+    }
 
-/// The `pkscript;tick;overall;available` entry of every nonzero balance, in
-/// JavaScript string order of pkscript then tick.
-fn brc20_balance_entries(mut rows: Vec<BalanceRow>) -> Result<Vec<String>, JsError> {
-    rows.sort_by(|a, b| {
-        compare_strings(&a.pkscript, &b.pkscript).then_with(|| compare_strings(&a.tick, &b.tick))
-    });
-    let mut entries = Vec::new();
-    for row in &rows {
-        if row.overall_balance.parse_int()? != 0.0 {
-            entries.push(format!(
-                "{};{};{};{}",
-                row.pkscript,
-                row.tick,
-                row.overall_balance.to_js_string()?,
-                row.available_balance.to_js_string()?,
-            ));
+    /// Adds the `prog;wallet;ticker;balance` entry of a BRC2.0 balance.
+    fn brc20_prog(&mut self, wallet: &str, ticker: &str, balance: &str) -> anyhow::Result<()> {
+        let entry = format!("prog;{wallet};{ticker};{balance}");
+        self.push(wallet, ticker, entry)
+    }
+
+    fn push(&mut self, owner: &str, ticker: &str, entry: String) -> anyhow::Result<()> {
+        if self.owner.as_deref() != Some(owner) {
+            // Postgres orders owners by UTF-8 bytes, which is JavaScript's
+            // order for the hex pkscripts and wallets the indexer writes
+            if let Some(last) = &self.owner {
+                anyhow::ensure!(
+                    compare_strings(last, owner).is_lt(),
+                    "balance owners out of order: {last:?} before {owner:?}"
+                );
+            }
+            self.hash_owner();
+            self.owner = Some(owner.to_string());
+        }
+        self.entries.push((ticker.to_string(), entry));
+        Ok(())
+    }
+
+    /// Hashes the held owner's entries in ticker order.
+    fn hash_owner(&mut self) {
+        self.entries.sort_by(|a, b| compare_strings(&a.0, &b.0));
+        for (_, entry) in self.entries.drain(..) {
+            if self.started {
+                self.sha256.update(EVENT_SEPARATOR);
+            }
+            self.sha256.update(entry);
+            self.started = true;
         }
     }
-    Ok(entries)
-}
 
-/// The `prog;wallet;ticker;balance` entry of every nonzero BRC2.0 balance,
-/// in JavaScript string order of wallet then ticker.
-fn prog_balance_entries(mut rows: Vec<ProgBalanceRow>) -> Vec<String> {
-    rows.sort_by(|a, b| {
-        compare_strings(&a.wallet, &b.wallet).then_with(|| compare_strings(&a.ticker, &b.ticker))
-    });
-    rows.iter()
-        .filter(|row| row.balance != "0")
-        .map(|row| format!("prog;{};{};{}", row.wallet, row.ticker, row.balance))
-        .collect()
-}
+    /// Ends a table: the next row starts another one's owner order.
+    fn end_table(&mut self) {
+        self.hash_owner();
+        self.owner = None;
+    }
 
-/// The sha256 hex of every nonzero BRC-20 balance followed by every nonzero
-/// BRC2.0 balance, joined by `|`. Without a BRC2.0 balance the string is the
-/// BRC-20 part alone.
-fn balances_hash(rows: Vec<BalanceRow>, prog: Vec<ProgBalanceRow>) -> Result<String, JsError> {
-    let mut entries = brc20_balance_entries(rows)?;
-    entries.extend(prog_balance_entries(prog));
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(entries.join(EVENT_SEPARATOR).as_bytes())
-    ))
-}
-
-/// The hash of the BRC-20 balances alone.
-#[cfg(test)]
-fn current_balances_hash(rows: Vec<BalanceRow>) -> Result<String, JsError> {
-    balances_hash(rows, Vec::new())
+    /// The hash in hex.
+    fn finish(mut self) -> String {
+        self.hash_owner();
+        format!("{:x}", self.sha256.finalize())
+    }
 }
 
 /// The hash of every current balance, BRC-20 and BRC2.0.
 ///
-/// The route reads, sorts and hashes the whole `brc20_current_balances` and
-/// `brc20_prog_current_balances` tables once per indexed block and serves
-/// that answer until the tip moves.
+/// The route streams the whole `brc20_current_balances` and
+/// `brc20_prog_current_balances` tables through the hash once per indexed
+/// block and serves that answer until the tip moves.
 #[utoipa::path(
     get,
     path = "/v1/brc20/get_hash_of_all_current_balances",
@@ -1103,40 +1110,36 @@ async fn current_balances_reply(
     conn: &mut PgConnection,
     height: Option<i32>,
 ) -> Result<Reply, ApiError> {
-    let rows = sqlx::query!(
-        r#"select pkscript, tick, overall_balance::text as "overall_balance", available_balance::text as "available_balance"
+    let mut hash = BalancesHash::default();
+    let mut rows = sqlx::query!(
+        r#"select pkscript, tick, overall_balance::text as "overall_balance!", available_balance::text as "available_balance!"
             from brc20_current_balances
-            order by pkscript asc, tick asc;"#
+            where overall_balance <> 0
+            order by pkscript collate "C";"#
     )
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut balances = Vec::with_capacity(rows.len());
-    for row in rows {
-        balances.push(BalanceRow {
-            pkscript: row.pkscript,
-            tick: row.tick,
-            overall_balance: pg_json::text(oid::NUMERIC, row.overall_balance.as_deref())?,
-            available_balance: pg_json::text(oid::NUMERIC, row.available_balance.as_deref())?,
-        });
+    .fetch(&mut *conn);
+    while let Some(row) = rows.try_next().await? {
+        hash.brc20(
+            &row.pkscript,
+            &row.tick,
+            &row.overall_balance,
+            &row.available_balance,
+        )?;
     }
-    let prog_rows = sqlx::query!(
+    drop(rows);
+    hash.end_table();
+    let mut rows = sqlx::query!(
         r#"select wallet, ticker, amount::text as "balance!"
             from brc20_prog_current_balances
-            where amount <> 0;"#
+            where amount <> 0
+            order by wallet collate "C";"#
     )
-    .fetch_all(&mut *conn)
-    .await?;
-    let prog_balances = prog_rows
-        .into_iter()
-        .map(|row| ProgBalanceRow {
-            wallet: row.wallet,
-            ticker: row.ticker,
-            balance: row.balance,
-        })
-        .collect();
-    // the whole tables are sorted and hashed in memory, off the async workers
-    let hash_hex =
-        tokio::task::spawn_blocking(move || balances_hash(balances, prog_balances)).await??;
+    .fetch(&mut *conn);
+    while let Some(row) = rows.try_next().await? {
+        hash.brc20_prog(&row.wallet, &row.ticker, &row.balance)?;
+    }
+    drop(rows);
+    let hash_hex = hash.finish();
     let indexer_version = indexer_version(&mut *conn).await?;
 
     Ok(Reply::send_json(js_object! {

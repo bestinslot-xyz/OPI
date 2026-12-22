@@ -6,78 +6,69 @@ use {
     crate::{js::json_stringify, qs::parse_query},
 };
 
-fn balance(pkscript: &str, tick: &str, overall: &str, available: &str) -> BalanceRow {
-    BalanceRow {
-        pkscript: pkscript.into(),
-        tick: tick.into(),
-        overall_balance: overall.into(),
-        available_balance: available.into(),
+/// The hash of `(pkscript, tick, overall, available)` rows, then
+/// `(wallet, ticker, balance)` rows, each in the order the route reads them.
+fn balances_hash(
+    brc20: &[(&str, &str, &str, &str)],
+    prog: &[(&str, &str, &str)],
+) -> anyhow::Result<String> {
+    let mut hash = BalancesHash::default();
+    for &(pkscript, tick, overall, available) in brc20 {
+        hash.brc20(pkscript, tick, overall, available)?;
     }
+    hash.end_table();
+    for &(wallet, ticker, balance) in prog {
+        hash.brc20_prog(wallet, ticker, balance)?;
+    }
+    Ok(hash.finish())
 }
 
 #[test]
-fn the_current_balances_hash_is_nodes() {
-    // node: the route's sort, filter, join and sha256 on these rows
-    let rows = vec![
-        balance("b", "x", "10", "5"),
-        balance("a", "z", "0", "0"),
-        balance("a", "y", "3", "3"),
-        balance("\u{e000}", "t", "1", "1"),
+fn the_balances_hash_is_nodes() {
+    // node: the route's sort, join and sha256 on these rows
+    let rows = [
+        ("a", "\u{e000}", "1", "1"),
+        ("a", "y", "3", "3"),
         // UTF-16 order puts the surrogate pair before U+E000
-        balance("\u{1F600}", "t", "2", "1"),
-        balance("a", "\u{e9}", "00012", "7"),
-        // parseInt("NaN") != 0 keeps the row; parseInt("-0") is -0, which
-        // is 0
-        balance("c", "q", "NaN", "0"),
-        balance("d", "q", "-0", "0"),
+        ("a", "\u{1F600}", "2", "1"),
+        ("a", "\u{e9}", "00012", "7"),
+        ("b", "x", "10", "5"),
+        ("c", "q", "NaN", "0"),
     ];
     assert_eq!(
-        current_balances_hash(rows).unwrap(),
-        "0515300901cc9179c6c8572229bc6d047b4a90d648d6f60633c6541bdd23c26c"
+        balances_hash(&rows, &[]).unwrap(),
+        "fa7b8d23701083f50216b744c5e0286d61be862e15da1170819ab5f47310b645"
     );
-    // no rows, or only zero balances: the hash of ''
-    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    assert_eq!(current_balances_hash(vec![]).unwrap(), empty);
+    // no rows: the hash of ''
     assert_eq!(
-        current_balances_hash(vec![balance("a", "b", "0", "5")]).unwrap(),
-        empty
+        balances_hash(&[], &[]).unwrap(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
-}
-
-fn prog(wallet: &str, ticker: &str, balance: &str) -> ProgBalanceRow {
-    ProgBalanceRow {
-        wallet: wallet.into(),
-        ticker: ticker.into(),
-        balance: balance.into(),
-    }
 }
 
 #[test]
 fn the_balances_hash_appends_the_brc20_prog_balances() {
-    let rows = || vec![balance("b", "x", "10", "5"), balance("a", "y", "3", "3")];
-    // BRC-20 rows, then `|` and the nonzero BRC2.0 rows by wallet then ticker
+    // BRC-20 rows, then `|` and the BRC2.0 rows by wallet then ticker; the
+    // first wallet sorts before the last pkscript
     assert_eq!(
         balances_hash(
-            rows(),
-            vec![
-                prog("0xb", "abc", "5"),
-                prog("0xa", "usdt", "7"),
-                prog("0xa", "zero", "0"),
-            ]
+            &[("a", "y", "3", "3"), ("b", "x", "10", "5")],
+            &[("0xa", "usdt", "7"), ("0xb", "abc", "5")],
         )
         .unwrap(),
         "100435d1a6ce852f4abc1e58321d523ad4c57c917695e1960e0cbc6ffaa9bce6"
     );
-    // no BRC2.0 balance, or only zeros: the BRC-20 hash alone
-    assert_eq!(
-        balances_hash(rows(), vec![prog("0xa", "t", "0")]).unwrap(),
-        current_balances_hash(rows()).unwrap()
-    );
     // BRC2.0 only: no leading separator
     assert_eq!(
-        balances_hash(vec![], vec![prog("0xa", "usdt", "7")]).unwrap(),
+        balances_hash(&[], &[("0xa", "usdt", "7")]).unwrap(),
         "b49cd8d2cc715b42ad66000db665de30b8e319041f856d519ecb1cdc69813616"
     );
+}
+
+#[test]
+fn the_balances_hash_refuses_owners_out_of_order() {
+    let rows = [("b", "x", "1", "1"), ("a", "x", "1", "1")];
+    assert!(balances_hash(&rows, &[]).is_err());
 }
 
 #[test]
