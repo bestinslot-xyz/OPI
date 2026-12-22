@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select pkscript, tick, overall_balance::text as \"overall_balance\", available_balance::text as \"available_balance\"\n            from brc20_current_balances\n            order by pkscript asc, tick asc;",
+  "query": "select pkscript, tick, overall_balance::text as \"overall_balance!\", available_balance::text as \"available_balance!\"\n            from brc20_current_balances\n            where overall_balance <> 0\n            order by pkscript collate \"C\";",
   "describe": {
     "columns": [
       {
@@ -27,13 +27,13 @@
       },
       {
         "ordinal": 2,
-        "name": "overall_balance",
+        "name": "overall_balance!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
         "ordinal": 3,
-        "name": "available_balance",
+        "name": "available_balance!",
         "type_info": "Text",
         "origin": "Expression"
       }
@@ -48,5 +48,5 @@
       null
     ]
   },
-  "hash": "b7d6aada524adc428bdd58dad50195b2f18e431f6bb7eb0637e736c736b7d43e"
+  "hash": "70ac158d3c01fd90f7b94abc3c22d31f2caf7a6955e41e3bc4d76d5160afa59e"
 }

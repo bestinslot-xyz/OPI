@@ -405,11 +405,15 @@ async fn live_current_balances_hash_matches_one_computed_in_sql() {
     // UTF-16 order unless a string holds a character in U+E000..U+FFFF
     // (UTF-16 puts those after the surrogate pairs)
     let (hash, upper_bmp): (String, i64) = sqlx::query_as(
-        r#"select encode(sha256(convert_to(coalesce(string_agg(
-                    pkscript || ';' || tick || ';' || overall_balance || ';' || available_balance,
-                    '|' order by pkscript collate "C", tick collate "C"), ''), 'UTF8')), 'hex'),
+        r#"select encode(sha256(convert_to(coalesce(string_agg(entry,
+                    '|' order by part, pkscript collate "C", tick collate "C"), ''), 'UTF8')), 'hex'),
                   count(*) filter (where pkscript || tick ~ '[-￿]')
-           from brc20_current_balances where overall_balance <> 0"#,
+           from (select 1 as part, pkscript, tick,
+                        concat_ws(';', pkscript, tick, overall_balance, available_balance) as entry
+                 from brc20_current_balances where overall_balance <> 0
+                 union all
+                 select 2, wallet, ticker, concat_ws(';', 'prog', wallet, ticker, amount)
+                 from brc20_prog_current_balances where amount <> 0) e"#,
     )
     .fetch_one(&pool)
     .await
