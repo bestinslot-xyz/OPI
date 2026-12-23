@@ -14,7 +14,7 @@ use {
     common::{get, with_seeded_pool},
     opi_api::config::Module,
     sqlx::{Connection, PgPool},
-    std::time::Duration,
+    std::time::{Duration, Instant},
 };
 
 const NAMES: &str = "/v1/sns/get_hash_of_all_registered_names";
@@ -210,6 +210,54 @@ FROM generate_series(1, 200) owner,
         },
     )
     .await;
+}
+
+/// On the test's single worker, the hash of either table takes turns with
+/// the other tasks: the longest gap between two turns of another task is a
+/// small part of the whole computation.
+#[tokio::test]
+async fn the_balances_hash_shares_its_worker() {
+    for (name, table) in [
+        (
+            "tip_cache_turns",
+            "INSERT INTO brc20_current_balances (pkscript, wallet, tick, overall_balance, available_balance, block_height)
+             SELECT lpad(n::text, 44, '0'), 'w' || n, 'ordi', n, n, 100 FROM generate_series(1, 200000) n;",
+        ),
+        (
+            "tip_cache_prog_turns",
+            "INSERT INTO brc20_prog_current_balances (wallet, ticker, amount, block_height)
+             SELECT '0x' || lpad(n::text, 40, '0'), 'ordi', n, 100 FROM generate_series(1, 200000) n;",
+        ),
+    ] {
+        with_seeded_pool(
+            Module::Brc20,
+            name,
+            None,
+            &[
+                include_str!("../../opi-brc20/src/database/sql/db_init.sql"),
+                "INSERT INTO brc20_block_hashes (block_height, block_hash) VALUES (100, 'h100');",
+                table,
+            ],
+            2,
+            |app, _pool| async move {
+                let started = Instant::now();
+                let hash = tokio::spawn(async move { body(&app, BALANCES).await });
+                let mut longest = Duration::ZERO;
+                while !hash.is_finished() {
+                    let turn = Instant::now();
+                    tokio::task::yield_now().await;
+                    longest = longest.max(turn.elapsed());
+                }
+                let total = started.elapsed();
+                hash.await.unwrap();
+                assert!(
+                    longest < total / 5,
+                    "{name}: another task waited {longest:?} of {total:?}"
+                );
+            },
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

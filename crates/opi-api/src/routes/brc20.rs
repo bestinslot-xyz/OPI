@@ -34,6 +34,7 @@ use {
     futures::{TryStreamExt, future::BoxFuture},
     sha2::{Digest, Sha256},
     sqlx::{PgConnection, PgExecutor},
+    tokio::task::consume_budget,
     utoipa::ToSchema,
     utoipa_axum::{router::UtoipaMethodRouterExt, routes},
 };
@@ -1125,6 +1126,9 @@ async fn current_balances_reply(
             &row.overall_balance,
             &row.available_balance,
         )?;
+        // A row that is already received is ready at once, so the loop
+        // yields its worker to the other requests through the task budget
+        consume_budget().await;
     }
     drop(rows);
     hash.end_table();
@@ -1137,6 +1141,7 @@ async fn current_balances_reply(
     .fetch(&mut *conn);
     while let Some(row) = rows.try_next().await? {
         hash.brc20_prog(&row.wallet, &row.ticker, &row.balance)?;
+        consume_budget().await;
     }
     drop(rows);
     let hash_hex = hash.finish();
